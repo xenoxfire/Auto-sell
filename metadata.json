@@ -1,0 +1,6 @@
+{
+  "name": "Sheet Pilot",
+  "description": "Personal floating bubble automation linking Telegram bots and Google Sheets with TOTP 2FA and auto-paste.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
