@@ -33,9 +33,10 @@ import java.util.Date
 import java.util.Locale
 
 /**
- * Central process-wide automation engine shared by the UI ViewModel and FloatingBubbleService.
- * Keeps the Google Sheet in memory, writes asynchronously through a queued channel
- * (optimistic UI, never blocks a bubble tap), and runs event-driven Telegram reply chaining.
+ * Central process-wide automation engine shared by UI ViewModel and FloatingBubbleService.
+ * Uses TDLib (official Telegram user client) to talk directly to the boss's bot as the user,
+ * keeps the Google Sheet in memory, writes asynchronously through a queued channel,
+ * and never blocks a floating bubble tap on the network.
  */
 class AutomationEngine(
     private val appContext: Context,
@@ -43,6 +44,16 @@ class AutomationEngine(
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
     private val writeQueue = Channel<SheetWriteTask>(capacity = Channel.UNLIMITED)
+
+    val tdClient = TdLibClient(appContext) { type, msg -> appendLog(type, msg) }
+
+    val tdAuthState: StateFlow<TdAuthUiState> = tdClient.authState
+
+    private val _tdCredentials = MutableStateFlow(TelegramCredentials())
+    val tdCredentials: StateFlow<TelegramCredentials> = _tdCredentials.asStateFlow()
+
+    private val _authFeedback = MutableStateFlow<ConnectionStatus>(ConnectionStatus.Idle)
+    val authFeedback: StateFlow<ConnectionStatus> = _authFeedback.asStateFlow()
 
     private val _bots = MutableStateFlow<List<BotProfile>>(emptyList())
     val bots: StateFlow<List<BotProfile>> = _bots.asStateFlow()
@@ -97,24 +108,40 @@ class AutomationEngine(
     private val _toastEvents = MutableSharedFlow<String>(extraBufferCapacity = 8)
     val toastEvents: SharedFlow<String> = _toastEvents.asSharedFlow()
 
-    private var pollingJob: Job? = null
     private var commandChainJob: Job? = null
     private var totpTickerJob: Job? = null
-    private var lastUpdateOffset: Long = 0L
 
     @Volatile
-    private var pendingReplyDeferred: CompletableDeferred<TelegramBotClient.BotMessage>? = null
+    private var pendingReplyDeferred: CompletableDeferred<TdLibClient.IncomingTdMessage>? = null
 
     init {
         val loadedBots = prefs.loadBots()
         _bots.value = loadedBots
-        _activeBotId.value = prefs.loadActiveBotId(loadedBots.first().id)
+        val activeId = prefs.loadActiveBotId(loadedBots.first().id)
             .takeIf { id -> loadedBots.any { it.id == id } } ?: loadedBots.first().id
+        _activeBotId.value = activeId
         _sheetConfig.value = prefs.loadSheetConfig()
         _settings.value = prefs.loadSettings()
         _logs.value = prefs.loadLogs()
 
-        // Start background sequential async Sheet writer
+        val activeBot = getActiveBot()
+        tdClient.setAllowedBotChatId(activeBot.resolvedChatId)
+
+        // Real-time TDLib incoming replies (strictly filtered to boss's bot chat)
+        scope.launch {
+            tdClient.incomingMessages.collect { msg ->
+                handleIncomingBotMessage(msg)
+            }
+        }
+
+        // Auto-reconnect saved Telegram user session on app startup
+        val creds = prefs.loadTelegramCredentials()
+        _tdCredentials.value = creds
+        if (creds.apiId.isNotBlank() && creds.apiHash.isNotBlank()) {
+            tdClient.initialize(creds.apiId, creds.apiHash)
+        }
+
+        // Background sequential async Sheet writer
         scope.launch {
             for (task in writeQueue) {
                 val cfg = _sheetConfig.value
@@ -149,6 +176,101 @@ class AutomationEngine(
     }
 
     // -------------------------------------------------------------------------
+    // TDLib Login & Bot Resolution
+    // -------------------------------------------------------------------------
+
+    fun saveAndStartTdLib(apiId: String, apiHash: String) {
+        val creds = TelegramCredentials(apiId.trim(), apiHash.trim())
+        if (creds.apiId.toIntOrNull() == null || creds.apiHash.isEmpty()) {
+            _authFeedback.value = ConnectionStatus.Failure("Enter valid numeric api_id and api_hash from my.telegram.org")
+            return
+        }
+        _authFeedback.value = ConnectionStatus.Idle
+        _tdCredentials.value = creds
+        prefs.saveTelegramCredentials(creds)
+        tdClient.initialize(creds.apiId, creds.apiHash)
+    }
+
+    fun submitPhone(phone: String) {
+        scope.launch {
+            _authFeedback.value = ConnectionStatus.Testing
+            val res = tdClient.submitPhoneNumber(phone)
+            _authFeedback.value = if (res.ok) {
+                ConnectionStatus.Success("Login code requested")
+            } else {
+                ConnectionStatus.Failure(res.error)
+            }
+        }
+    }
+
+    fun submitCode(code: String) {
+        scope.launch {
+            _authFeedback.value = ConnectionStatus.Testing
+            val res = tdClient.submitAuthCode(code)
+            _authFeedback.value = if (res.ok) {
+                ConnectionStatus.Idle
+            } else {
+                ConnectionStatus.Failure(res.error)
+            }
+        }
+    }
+
+    fun submitPassword(password: String) {
+        scope.launch {
+            _authFeedback.value = ConnectionStatus.Testing
+            val res = tdClient.submitPassword(password)
+            _authFeedback.value = if (res.ok) {
+                ConnectionStatus.Idle
+            } else {
+                ConnectionStatus.Failure(res.error)
+            }
+        }
+    }
+
+    fun logoutTelegram() {
+        scope.launch {
+            _authFeedback.value = ConnectionStatus.Idle
+            tdClient.logout()
+            _bots.update { list ->
+                list.map { it.copy(resolvedChatId = 0L, resolvedTitle = "", resolvedUsername = "") }
+            }
+            prefs.saveBots(_bots.value)
+            _botStatus.value = ConnectionStatus.Idle
+            showToast("Logged out from Telegram")
+        }
+    }
+
+    fun resolveActiveBotLink() {
+        val bot = getActiveBot()
+        if (tdAuthState.value !is TdAuthUiState.Ready) {
+            _botStatus.value = ConnectionStatus.Failure("Log in to your Telegram account first")
+            return
+        }
+        scope.launch {
+            _botStatus.value = ConnectionStatus.Testing
+            val res = tdClient.resolveAndOpenBot(bot.botLink)
+            if (res.ok && res.data != null) {
+                val resolved = res.data
+                updateActiveBot {
+                    it.copy(
+                        resolvedChatId = resolved.chatId,
+                        resolvedTitle = resolved.title,
+                        resolvedUsername = resolved.username
+                    )
+                }
+                tdClient.setAllowedBotChatId(resolved.chatId)
+                _botStatus.value = ConnectionStatus.Success(
+                    "Locked to ${resolved.title} (@${resolved.username} · ID ${resolved.chatId})"
+                )
+                appendLog(LogType.INFO, "Bot chat locked: ${resolved.title} (@${resolved.username})")
+            } else {
+                _botStatus.value = ConnectionStatus.Failure(res.error)
+                appendLog(LogType.ERROR, "Bot resolve failed: ${res.error}")
+            }
+        }
+    }
+
+    // -------------------------------------------------------------------------
     // Configuration mutators
     // -------------------------------------------------------------------------
 
@@ -157,8 +279,8 @@ class AutomationEngine(
             _activeBotId.value = botId
             prefs.saveActiveBotId(botId)
             val bot = getActiveBot()
-            appendLog(LogType.INFO, "Active bot switched to: ${bot.name}")
-            if (_isServiceRunning.value) restartPolling()
+            tdClient.setAllowedBotChatId(bot.resolvedChatId)
+            appendLog(LogType.INFO, "Active bot profile: ${bot.name}")
         }
     }
 
@@ -175,8 +297,8 @@ class AutomationEngine(
         if (selectImmediately) {
             _activeBotId.value = bot.id
             prefs.saveActiveBotId(bot.id)
+            tdClient.setAllowedBotChatId(bot.resolvedChatId)
         }
-        if (_isServiceRunning.value) restartPolling()
     }
 
     fun deleteBot(botId: String) {
@@ -190,19 +312,21 @@ class AutomationEngine(
             val next = _bots.value.first()
             _activeBotId.value = next.id
             prefs.saveActiveBotId(next.id)
+            tdClient.setAllowedBotChatId(next.resolvedChatId)
         }
     }
 
     fun updateActiveBot(transform: (BotProfile) -> BotProfile) {
-        val current = getActiveBot()
-        val updated = transform(current)
+        val updated = transform(getActiveBot())
         upsertBot(updated, selectImmediately = false)
+        if (updated.id == _activeBotId.value) {
+            tdClient.setAllowedBotChatId(updated.resolvedChatId)
+        }
     }
 
     fun updateSheetConfig(newConfig: SheetConfig) {
         _sheetConfig.value = newConfig
         prefs.saveSheetConfig(newConfig)
-        // Re-resolve columns immediately in memory so UI updates with zero lag
         _sheetSnapshot.update { snap ->
             snap.copy(
                 resolvedColumns = GoogleSheetClient.resolveColumns(
@@ -223,7 +347,6 @@ class AutomationEngine(
         _isServiceRunning.value = running
         if (running) {
             appendLog(LogType.INFO, "Floating controls started")
-            startPolling()
             if (_sheetSnapshot.value.rows.isEmpty() &&
                 (_sheetConfig.value.sheetUrl.isNotBlank() || _sheetConfig.value.scriptUrl.isNotBlank())
             ) {
@@ -231,7 +354,6 @@ class AutomationEngine(
             }
         } else {
             appendLog(LogType.INFO, "Floating controls stopped")
-            stopPolling()
             commandChainJob?.cancel()
             pendingReplyDeferred?.cancel()
             totpTickerJob?.cancel()
@@ -241,96 +363,13 @@ class AutomationEngine(
     }
 
     // -------------------------------------------------------------------------
-    // Telegram testing & event-driven polling
+    // Real-time bot reply handler
     // -------------------------------------------------------------------------
 
-    fun testActiveBot() {
-        val bot = getActiveBot()
-        scope.launch {
-            _botStatus.value = ConnectionStatus.Testing
-            val res = TelegramBotClient.testBot(bot.token)
-            if (res.ok && res.data != null) {
-                val info = res.data
-                _botStatus.value = ConnectionStatus.Success("Connected: @${info.username} (${info.firstName})")
-                appendLog(LogType.INFO, "Bot connected: @${info.username}")
-            } else {
-                _botStatus.value = ConnectionStatus.Failure(res.error)
-                appendLog(LogType.ERROR, "Bot test failed: ${res.error}")
-            }
-        }
-    }
-
-    fun detectChatIdForActiveBot() {
-        val bot = getActiveBot()
-        scope.launch {
-            _botStatus.value = ConnectionStatus.Testing
-            val res = TelegramBotClient.detectChatId(bot.token)
-            if (res.ok && res.data != null) {
-                updateActiveBot { it.copy(chatId = res.data.chatId) }
-                _botStatus.value = ConnectionStatus.Success("Detected Chat ID: ${res.data.chatId} (${res.data.title})")
-                appendLog(LogType.INFO, "Chat ID detected: ${res.data.chatId} (${res.data.title})")
-            } else {
-                _botStatus.value = ConnectionStatus.Failure(res.error)
-                appendLog(LogType.WARNING, "Chat ID detect: ${res.error}")
-            }
-        }
-    }
-
-    private fun restartPolling() {
-        stopPolling()
-        startPolling()
-    }
-
-    private fun startPolling() {
-        if (pollingJob?.isActive == true) return
-        val bot = getActiveBot()
-        if (bot.token.isBlank()) return
-
-        pollingJob = scope.launch {
-            // Skip stale history updates on fresh start so old replies don't overwrite chips
-            val warm = TelegramBotClient.getUpdates(bot.token, offset = -1, timeoutSeconds = 0)
-            if (warm.ok && !warm.data.isNullOrEmpty()) {
-                lastUpdateOffset = warm.data.maxOf { it.updateId } + 1
-            }
-
-            while (isActive) {
-                val currentBot = getActiveBot()
-                if (currentBot.token.isBlank()) {
-                    delay(1500)
-                    continue
-                }
-                val result = TelegramBotClient.getUpdates(
-                    token = currentBot.token,
-                    offset = lastUpdateOffset,
-                    timeoutSeconds = 20
-                )
-                if (!result.ok) {
-                    delay(2000)
-                    continue
-                }
-                val msgs = result.data.orEmpty()
-                for (msg in msgs) {
-                    if (msg.updateId >= lastUpdateOffset) {
-                        lastUpdateOffset = msg.updateId + 1
-                    }
-                    if (currentBot.chatId.isNotBlank() && msg.chatId != currentBot.chatId.trim()) {
-                        continue
-                    }
-                    handleIncomingBotMessage(msg)
-                }
-            }
-        }
-    }
-
-    private fun stopPolling() {
-        pollingJob?.cancel()
-        pollingJob = null
-    }
-
-    private fun handleIncomingBotMessage(msg: TelegramBotClient.BotMessage) {
+    private fun handleIncomingBotMessage(msg: TdLibClient.IncomingTdMessage) {
         appendLog(LogType.BOT_REPLY, msg.text)
 
-        // Update monospace side chips (replaces previous reply's chips!)
+        // Replace chips strictly with monospace entities matching Settings "Show keys"
         val newChips = TelegramBotClient.parseMonospaceChips(
             text = msg.text,
             entities = msg.entities,
@@ -354,7 +393,7 @@ class AutomationEngine(
             )
         }
 
-        // Signal event-driven waiter immediately (no fixed delays!)
+        // Signal event-driven command waiter immediately (zero fixed delay!)
         val waiter = pendingReplyDeferred
         if (waiter != null && !waiter.isCompleted) {
             waiter.complete(msg)
@@ -395,13 +434,9 @@ class AutomationEngine(
         }
     }
 
-    /**
-     * Updates the in-memory sheet IMMEDIATELY (optimistic UI) and queues the async network write.
-     */
     private fun enqueueSheetWrite(sheetRow: Int, colIndex: Int, value: String, label: String) {
         if (sheetRow < 1 || colIndex < 0) return
 
-        // Optimistic update in memory so next 👥 immediately sees the right state
         _sheetSnapshot.update { snap ->
             val mutableRows = snap.rows.map { it.toMutableList() }.toMutableList()
             val rIdx = sheetRow - 1
@@ -435,9 +470,6 @@ class AutomationEngine(
     // Floating Bubble Actions (ALL instant, never block on network!)
     // -------------------------------------------------------------------------
 
-    /**
-     * ☯ — Generate 6-digit RFC 6238 TOTP from ACTIVE row's secret, copy to clipboard, show countdown.
-     */
     fun onBubbleTotpTap() {
         val row = _activeRow.value
         if (row == null) {
@@ -478,10 +510,6 @@ class AutomationEngine(
         }
     }
 
-    /**
-     * 👥 — Take next free row, auto-paste Col A & Col B immediately, show ❎ bubble,
-     * and start event-driven sequential bot command sending.
-     */
     fun onBubbleNextRowTap() {
         val snap = _sheetSnapshot.value
         val cfg = _sheetConfig.value
@@ -538,7 +566,7 @@ class AutomationEngine(
             }
         }
 
-        // 2. Immediately start event-driven sequential bot command chain
+        // 2. Event-driven sequential bot command chain via TDLib
         startCommandChain()
     }
 
@@ -550,23 +578,27 @@ class AutomationEngine(
             appendLog(LogType.WARNING, "No commands configured for ${bot.name}")
             return
         }
-        if (bot.token.isBlank() || bot.chatId.isBlank()) {
-            showToast("Set Bot Token & Chat ID in Bot tab")
-            appendLog(LogType.ERROR, "Cannot send commands: Bot Token or Chat ID missing")
+        if (tdAuthState.value !is TdAuthUiState.Ready) {
+            showToast("Log in to Telegram in Bot tab first")
+            appendLog(LogType.ERROR, "Cannot send commands: Telegram not logged in")
             return
         }
-        if (pollingJob?.isActive != true) {
-            startPolling()
+        if (bot.resolvedChatId == 0L) {
+            showToast("Resolve boss's bot link in Bot tab first")
+            appendLog(LogType.ERROR, "Cannot send commands: bot chat not resolved")
+            return
         }
+
+        tdClient.setAllowedBotChatId(bot.resolvedChatId)
 
         commandChainJob = scope.launch {
             val timeoutMs = _settings.value.botReplyTimeoutSec * 1000L
             for ((idx, cmd) in cmds.withIndex()) {
-                val waiter = if (idx < cmds.lastIndex) CompletableDeferred<TelegramBotClient.BotMessage>() else null
+                val waiter = if (idx < cmds.lastIndex) CompletableDeferred<TdLibClient.IncomingTdMessage>() else null
                 pendingReplyDeferred = waiter
 
                 appendLog(LogType.COMMAND, cmd)
-                val sendRes = TelegramBotClient.sendMessage(bot.token, bot.chatId, cmd)
+                val sendRes = tdClient.sendTextToBot(bot.resolvedChatId, cmd)
                 if (!sendRes.ok) {
                     pendingReplyDeferred = null
                     appendLog(LogType.ERROR, "Command #${idx + 1} failed: ${sendRes.error}")
@@ -574,7 +606,6 @@ class AutomationEngine(
                     break
                 }
 
-                // Event-driven wait for bot's reply before sending the next command
                 if (waiter != null) {
                     val reply = withTimeoutOrNull(timeoutMs) { waiter.await() }
                     pendingReplyDeferred = null
@@ -588,10 +619,6 @@ class AutomationEngine(
         }
     }
 
-    /**
-     * 🔒 — Copy active row's 2FA secret to clipboard, OR if setting is ON ask confirmation
-     * in a small dialog before sending it to the bot.
-     */
     fun onBubbleLockTap() {
         val row = _activeRow.value
         if (row == null) {
@@ -617,13 +644,13 @@ class AutomationEngine(
         val secret = _pendingConfirm2faSecret.value ?: return
         _pendingConfirm2faSecret.value = null
         val bot = getActiveBot()
-        if (bot.token.isBlank() || bot.chatId.isBlank()) {
-            showToast("Set Bot Token & Chat ID first")
+        if (tdAuthState.value !is TdAuthUiState.Ready || bot.resolvedChatId == 0L) {
+            showToast("Log in & resolve bot chat in Bot tab first")
             return
         }
         scope.launch {
             appendLog(LogType.COMMAND, secret)
-            val res = TelegramBotClient.sendMessage(bot.token, bot.chatId, secret)
+            val res = tdClient.sendTextToBot(bot.resolvedChatId, secret)
             if (res.ok) {
                 showToast("2FA secret sent to bot")
             } else {
@@ -637,11 +664,6 @@ class AutomationEngine(
         _pendingConfirm2faSecret.value = null
     }
 
-    /**
-     * 📨 — Take ALL text currently on clipboard (3000+ words supported, zero loss),
-     * send ALL to bot (word-safe chunk split), write ALL to active row payload column,
-     * and switch ❎ bubble -> ✅ INSTANTLY!
-     */
     fun onBubbleSendPayloadTap() {
         val row = _activeRow.value
         if (row == null) {
@@ -659,7 +681,6 @@ class AutomationEngine(
         _activeRow.value = row.copy(payloadSent = true)
         hapticTick()
 
-        // Queue async write of ALL clipboard text to payload column
         val payloadCol = _sheetSnapshot.value.resolvedColumns.payloadIndex
         val wordCount = text.trim().split(Regex("\\s+")).size
         enqueueSheetWrite(
@@ -669,11 +690,10 @@ class AutomationEngine(
             label = "Payload ($wordCount words, ${text.length} chars)"
         )
 
-        // Send ALL clipboard text to Telegram bot in lossless ordered chunks
         val bot = getActiveBot()
-        if (bot.token.isBlank() || bot.chatId.isBlank()) {
-            showToast("Saved locally (set Bot Token & Chat ID to send)")
-            appendLog(LogType.ERROR, "Payload not sent to bot: Token or Chat ID missing")
+        if (tdAuthState.value !is TdAuthUiState.Ready || bot.resolvedChatId == 0L) {
+            showToast("Saved locally (connect Telegram & bot in Bot tab to send)")
+            appendLog(LogType.ERROR, "Payload not sent to Telegram: not logged in or bot chat missing")
             return
         }
 
@@ -681,11 +701,7 @@ class AutomationEngine(
         scope.launch {
             val chunks = TelegramBotClient.splitMessageSafely(text)
             appendLog(LogType.COMMAND, if (chunks.size > 1) "Payload ($wordCount words · ${chunks.size} parts):\n$text" else text)
-            val res = TelegramBotClient.sendLongMessage(
-                token = bot.token,
-                chatId = bot.chatId,
-                fullText = text
-            )
+            val res = tdClient.sendTextToBot(bot.resolvedChatId, text)
             if (res.ok) {
                 showToast(if (chunks.size > 1) "Sent all ${chunks.size} parts ($wordCount words)" else "Sent $wordCount words")
             } else {
@@ -695,11 +711,6 @@ class AutomationEngine(
         }
     }
 
-    /**
-     * ✅ / ❎ — Dual action bubble.
-     * - COMPLETE (✅): send Last command + write "✅ Complete" + timestamp -> close row.
-     * - CANCEL (❎): send Break command + write "❎ Cancel" + timestamp -> close row.
-     */
     fun onBubbleActionStatusTap() {
         val row = _activeRow.value ?: return
         val isComplete = _actionBubbleMode.value == ActionBubbleMode.COMPLETE
@@ -711,7 +722,6 @@ class AutomationEngine(
         val timeText = GoogleSheetClient.formatTimestamp()
         val commandToSend = (if (isComplete) bot.lastCommand else bot.breakCommand).trim()
 
-        // Close row & hide ❎/✅ bubble immediately (optimistic, instant)
         commandChainJob?.cancel()
         pendingReplyDeferred?.cancel()
         _isActionBubbleVisible.value = false
@@ -724,10 +734,10 @@ class AutomationEngine(
 
         showToast(if (isComplete) "Row #${row.sheetRow} completed" else "Row #${row.sheetRow} cancelled")
 
-        if (commandToSend.isNotEmpty() && bot.token.isNotBlank() && bot.chatId.isNotBlank()) {
+        if (commandToSend.isNotEmpty() && tdAuthState.value is TdAuthUiState.Ready && bot.resolvedChatId != 0L) {
             scope.launch {
                 appendLog(LogType.COMMAND, commandToSend)
-                val res = TelegramBotClient.sendMessage(bot.token, bot.chatId, commandToSend)
+                val res = tdClient.sendTextToBot(bot.resolvedChatId, commandToSend)
                 if (!res.ok) {
                     appendLog(LogType.ERROR, "Status command failed: ${res.error}")
                 }

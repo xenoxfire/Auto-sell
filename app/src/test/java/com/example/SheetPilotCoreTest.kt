@@ -95,4 +95,17 @@ class SheetPilotCoreTest {
         assertEquals("Line1\nLine2", parsed[1][1])
         assertEquals("JBSWY3DPEHPK3PXP", parsed[1][2])
     }
+
+    @Test
+    fun tdlib_parseBotUsernameAndFloodWait() {
+        assertEquals("boss_work_bot", com.example.core.TdLibClient.parseBotUsername("https://t.me/boss_work_bot"))
+        assertEquals("boss_work_bot", com.example.core.TdLibClient.parseBotUsername("t.me/boss_work_bot?start=123"))
+        assertEquals("boss_work_bot", com.example.core.TdLibClient.parseBotUsername("@boss_work_bot"))
+        assertEquals("boss_work_bot", com.example.core.TdLibClient.parseBotUsername("boss_work_bot"))
+        assertEquals(null, com.example.core.TdLibClient.parseBotUsername("https://example.com/nope"))
+
+        assertEquals(35, com.example.core.TdLibClient.extractFloodWaitSeconds("429: Too Many Requests: retry after 35"))
+        assertEquals(12, com.example.core.TdLibClient.extractFloodWaitSeconds("FLOOD_WAIT_12"))
+        assertEquals(null, com.example.core.TdLibClient.extractFloodWaitSeconds("400: CHAT_ID_INVALID"))
+    }
 }

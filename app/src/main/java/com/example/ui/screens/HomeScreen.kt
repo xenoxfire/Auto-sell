@@ -255,8 +255,16 @@ fun HomeScreen(viewModel: MainViewModel) {
                 )
             }
             Spacer(Modifier.height(4.dp))
+            val tgAuth by viewModel.tdAuthState.collectAsStateWithLifecycle()
+            val tgLabel = when (tgAuth) {
+                is com.example.core.TdAuthUiState.Ready -> "TG Online"
+                is com.example.core.TdAuthUiState.Connecting -> "TG Connecting"
+                else -> "TG Logged Out"
+            }
+            val botLabel = activeBot?.resolvedUsername?.takeIf { it.isNotBlank() }?.let { "@$it" }
+                ?: activeBot?.name ?: "No bot"
             Text(
-                text = "Bot: ${activeBot?.name ?: "None"} · ${if (pendingWrites > 0) "$pendingWrites write(s) queued" else sheetSnap.sourceLabel}",
+                text = "$tgLabel · $botLabel · ${if (pendingWrites > 0) "$pendingWrites write(s) queued" else sheetSnap.sourceLabel}",
                 style = MaterialTheme.typography.bodySmall,
                 color = TextSecondary,
                 modifier = Modifier.padding(horizontal = 4.dp)

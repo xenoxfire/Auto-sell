@@ -2,11 +2,29 @@ package com.example.core
 
 import java.util.UUID
 
+sealed interface TdAuthUiState {
+    data object NeedsCredentials : TdAuthUiState
+    data object Connecting : TdAuthUiState
+    data object WaitPhone : TdAuthUiState
+    data class WaitCode(val hint: String = "") : TdAuthUiState
+    data class WaitPassword(val hint: String = "") : TdAuthUiState
+    data class Ready(val displayName: String, val phoneNumber: String) : TdAuthUiState
+    data object LoggingOut : TdAuthUiState
+    data class Error(val message: String) : TdAuthUiState
+}
+
+data class TelegramCredentials(
+    val apiId: String = "",
+    val apiHash: String = ""
+)
+
 data class BotProfile(
     val id: String = UUID.randomUUID().toString(),
-    val name: String = "Main Bot",
-    val token: String = "",
-    val chatId: String = "",
+    val name: String = "Work Bot",
+    val botLink: String = "",
+    val resolvedChatId: Long = 0L,
+    val resolvedTitle: String = "",
+    val resolvedUsername: String = "",
     val commands: List<String> = listOf(""),
     val breakCommand: String = "/cancel",
     val lastCommand: String = "/done"

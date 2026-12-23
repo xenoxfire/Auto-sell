@@ -9,16 +9,32 @@ import com.example.core.ColumnOverrides
 import com.example.core.LogEntry
 import com.example.core.LogType
 import com.example.core.SheetConfig
+import com.example.core.TelegramCredentials
 import org.json.JSONArray
 import org.json.JSONObject
 
 /**
  * Ultra-lightweight local persistence using SharedPreferences + org.json.
- * Avoids Room/DataStore binary bloat while keeping startup instantaneous.
+ * Stores TDLib credentials (session itself lives in filesDir/tdlib_db),
+ * bot presets/commands, sheet config, settings, logs, and bubble position.
  */
 class PreferencesRepository(context: Context) {
     private val prefs: SharedPreferences =
         context.applicationContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+
+    fun loadTelegramCredentials(): TelegramCredentials {
+        return TelegramCredentials(
+            apiId = prefs.getString(KEY_TD_API_ID, "").orEmpty(),
+            apiHash = prefs.getString(KEY_TD_API_HASH, "").orEmpty()
+        )
+    }
+
+    fun saveTelegramCredentials(creds: TelegramCredentials) {
+        prefs.edit()
+            .putString(KEY_TD_API_ID, creds.apiId.trim())
+            .putString(KEY_TD_API_HASH, creds.apiHash.trim())
+            .apply()
+    }
 
     fun loadBots(): List<BotProfile> {
         val raw = prefs.getString(KEY_BOTS, null) ?: return listOf(BotProfile())
@@ -35,9 +51,11 @@ class PreferencesRepository(context: Context) {
                 list.add(
                     BotProfile(
                         id = obj.optString("id"),
-                        name = obj.optString("name", "Bot ${i + 1}"),
-                        token = obj.optString("token", ""),
-                        chatId = obj.optString("chatId", ""),
+                        name = obj.optString("name", "Work Bot ${i + 1}"),
+                        botLink = obj.optString("botLink", ""),
+                        resolvedChatId = obj.optLong("resolvedChatId", 0L),
+                        resolvedTitle = obj.optString("resolvedTitle", ""),
+                        resolvedUsername = obj.optString("resolvedUsername", ""),
                         commands = if (cmds.isEmpty()) listOf("") else cmds,
                         breakCommand = obj.optString("breakCommand", "/cancel"),
                         lastCommand = obj.optString("lastCommand", "/done")
@@ -57,8 +75,10 @@ class PreferencesRepository(context: Context) {
                 JSONObject().apply {
                     put("id", bot.id)
                     put("name", bot.name)
-                    put("token", bot.token)
-                    put("chatId", bot.chatId)
+                    put("botLink", bot.botLink)
+                    put("resolvedChatId", bot.resolvedChatId)
+                    put("resolvedTitle", bot.resolvedTitle)
+                    put("resolvedUsername", bot.resolvedUsername)
                     put("commands", cmdArr)
                     put("breakCommand", bot.breakCommand)
                     put("lastCommand", bot.lastCommand)
@@ -187,7 +207,6 @@ class PreferencesRepository(context: Context) {
                     )
                 )
             }
-            // Guarantee chronological order: oldest at index 0 (TOP), newest at last index (BOTTOM)
             list.sortedBy { it.timestampMs }
         }.getOrElse { emptyList() }
     }
@@ -230,6 +249,8 @@ class PreferencesRepository(context: Context) {
 
     companion object {
         private const val PREFS_NAME = "xeno_auto_prefs"
+        private const val KEY_TD_API_ID = "td_api_id"
+        private const val KEY_TD_API_HASH = "td_api_hash"
         private const val KEY_BOTS = "bots_json"
         private const val KEY_ACTIVE_BOT_ID = "active_bot_id"
         private const val KEY_SHEET_CONFIG = "sheet_config_json"

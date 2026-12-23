@@ -15,6 +15,8 @@ import com.example.core.LogEntry
 import com.example.core.ReplyChip
 import com.example.core.SheetConfig
 import com.example.core.SheetSnapshot
+import com.example.core.TdAuthUiState
+import com.example.core.TelegramCredentials
 import com.example.service.FloatingBubbleService
 import com.example.util.PermissionHelper
 import com.example.util.PermissionSnapshot
@@ -35,6 +37,10 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
 
     private val _permissions = MutableStateFlow(PermissionHelper.checkAll(application))
     val permissions: StateFlow<PermissionSnapshot> = _permissions.asStateFlow()
+
+    val tdAuthState: StateFlow<TdAuthUiState> = engine.tdAuthState
+    val tdCredentials: StateFlow<TelegramCredentials> = engine.tdCredentials
+    val authFeedback: StateFlow<ConnectionStatus> = engine.authFeedback
 
     val bots: StateFlow<List<BotProfile>> = engine.bots
     val activeBotId: StateFlow<String> = engine.activeBotId
@@ -69,12 +75,18 @@ class MainViewModel(application: Application) : AndroidViewModel(application) {
         }
     }
 
+    // TDLib user auth & bot link resolution
+    fun saveAndStartTdLib(apiId: String, apiHash: String) = engine.saveAndStartTdLib(apiId, apiHash)
+    fun submitPhone(phone: String) = engine.submitPhone(phone)
+    fun submitCode(code: String) = engine.submitCode(code)
+    fun submitPassword(password: String) = engine.submitPassword(password)
+    fun logoutTelegram() = engine.logoutTelegram()
+    fun resolveActiveBotLink() = engine.resolveActiveBotLink()
+
     fun selectBot(id: String) = engine.selectBot(id)
     fun upsertBot(bot: BotProfile, selectImmediately: Boolean = true) = engine.upsertBot(bot, selectImmediately)
     fun deleteBot(id: String) = engine.deleteBot(id)
     fun updateActiveBot(transform: (BotProfile) -> BotProfile) = engine.updateActiveBot(transform)
-    fun testActiveBot() = engine.testActiveBot()
-    fun detectChatId() = engine.detectChatIdForActiveBot()
 
     fun updateSheetConfig(config: SheetConfig) = engine.updateSheetConfig(config)
     fun testAndRefreshSheet() = engine.refreshSheet(silent = false)
