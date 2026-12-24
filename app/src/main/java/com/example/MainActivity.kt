@@ -30,12 +30,15 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
@@ -76,7 +79,11 @@ class MainActivity : ComponentActivity() {
 @Composable
 private fun SheetPilotRoot(viewModel: MainViewModel) {
     var currentTab by rememberSaveable { mutableStateOf(AppTab.HOME) }
-    val pendingConfirmSecret by viewModel.pendingConfirm2faSecret.collectAsStateWithLifecycle()
+    // Keep visited tab compositions alive for zero-lag instant switching (no animations, no re-creation)
+    val visitedTabs = remember { mutableStateListOf(AppTab.HOME) }
+    if (currentTab !in visitedTabs) {
+        visitedTabs.add(currentTab)
+    }
 
     if (currentTab != AppTab.HOME) {
         BackHandler { currentTab = AppTab.HOME }
@@ -130,24 +137,45 @@ private fun SheetPilotRoot(viewModel: MainViewModel) {
                 .padding(innerPadding),
             contentAlignment = Alignment.TopCenter
         ) {
-            when (currentTab) {
-                AppTab.HOME -> HomeScreen(viewModel)
-                AppTab.BOT -> BotScreen(viewModel)
-                AppTab.SHEET -> SheetScreen(viewModel)
-                AppTab.LOG -> LogScreen(viewModel)
-                AppTab.SETTINGS -> SettingsScreen(viewModel)
+            AppTab.entries.forEach { tab ->
+                if (tab in visitedTabs) {
+                    val isSelected = currentTab == tab
+                    Box(
+                        modifier = Modifier
+                            .fillMaxSize()
+                            .keepAliveVisibility(isSelected),
+                        contentAlignment = Alignment.TopCenter
+                    ) {
+                        when (tab) {
+                            AppTab.HOME -> HomeScreen(
+                                viewModel = viewModel,
+                                onOpenSheetTab = { currentTab = AppTab.SHEET }
+                            )
+                            AppTab.BOT -> BotScreen(viewModel)
+                            AppTab.SHEET -> SheetScreen(viewModel)
+                            AppTab.LOG -> LogScreen(viewModel)
+                            AppTab.SETTINGS -> SettingsScreen(viewModel)
+                        }
+                    }
+                }
             }
         }
     }
 
-    // Fallback in-app confirmation dialog if user tapped 🔒 while app is in foreground
+    // Scoped confirm dialog collector so only the dialog recomposes when triggered
+    Confirm2faDialogHost(viewModel)
+}
+
+@Composable
+private fun Confirm2faDialogHost(viewModel: MainViewModel) {
+    val pendingConfirmSecret by viewModel.pendingConfirm2faSecret.collectAsStateWithLifecycle()
     pendingConfirmSecret?.let { secret ->
         val masked = if (secret.length > 8) "${secret.take(4)}••••${secret.takeLast(4)}" else "••••"
         AlertDialog(
             onDismissRequest = { viewModel.dismissSend2fa() },
             containerColor = SlateSurfaceHigh,
             title = { Text("🔒 Send 2FA Secret to Bot?") },
-            text = { Text("Send active row's 2FA secret ($masked) to your Telegram bot?") },
+            text = { Text("Secret ($masked) is already copied to clipboard. Send it to your bot now?") },
             confirmButton = {
                 Button(
                     onClick = { viewModel.confirmSend2fa() },
@@ -160,5 +188,20 @@ private fun SheetPilotRoot(viewModel: MainViewModel) {
                 TextButton(onClick = { viewModel.dismissSend2fa() }) { Text("Cancel") }
             }
         )
+    }
+}
+
+/**
+ * Keeps a tab composable alive in memory while hiding inactive tabs with zero layout size
+ * and zero touch interception, making tab switches instantaneous.
+ */
+private fun Modifier.keepAliveVisibility(visible: Boolean): Modifier = layout { measurable, constraints ->
+    val placeable = measurable.measure(constraints)
+    if (visible) {
+        layout(placeable.width, placeable.height) {
+            placeable.place(0, 0)
+        }
+    } else {
+        layout(0, 0) { }
     }
 }

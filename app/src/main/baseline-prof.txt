@@ -1,0 +1,16 @@
+HSPLcom/example/SheetPilotApp;->onCreate()V
+HSPLcom/example/MainActivity;->onCreate(Landroid/os/Bundle;)V
+HSPLcom/example/core/AutomationEngine;-><init>(Landroid/content/Context;Lcom/example/data/PreferencesRepository;)V
+HSPLcom/example/core/TdLibClient;->**(**)**
+HSPLcom/example/core/GoogleSheetClient;->**(**)**
+HSPLcom/example/core/TelegramBotClient;->**(**)**
+HSPLcom/example/data/PreferencesRepository;->**(**)**
+HSPLcom/example/service/FloatingBubbleService;->**(**)**
+HSPLcom/example/service/AutoPasteAccessibilityService;->**(**)**
+HSPLcom/example/service/ClipboardReaderActivity;->**(**)**
+HSPLcom/example/ui/MainViewModel;->**(**)**
+HSPLcom/example/ui/screens/HomeScreenKt;->**(**)**
+HSPLcom/example/ui/screens/BotScreenKt;->**(**)**
+HSPLcom/example/ui/screens/SheetScreenKt;->**(**)**
+HSPLcom/example/ui/screens/LogScreenKt;->**(**)**
+HSPLcom/example/ui/screens/SettingsScreenKt;->**(**)**

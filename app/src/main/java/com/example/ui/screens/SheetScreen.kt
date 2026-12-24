@@ -137,6 +137,24 @@ fun SheetScreen(viewModel: MainViewModel) {
                     shape = RoundedCornerShape(12.dp)
                 )
 
+                val hasScript = GoogleSheetClient.isAppsScriptUrl(config.scriptUrl) ||
+                    GoogleSheetClient.isAppsScriptUrl(config.sheetUrl)
+                if (!hasScript) {
+                    Surface(
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(12.dp),
+                        color = com.example.ui.theme.RoseContainer,
+                        border = BorderStroke(1.dp, com.example.ui.theme.RoseError.copy(alpha = 0.55f))
+                    ) {
+                        Text(
+                            text = "⚠ Sheet writing is OFF: paste your Apps Script /exec URL above (see 3 steps below) to save results, payloads, status, and timestamps.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = com.example.ui.theme.RoseError,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp)
+                        )
+                    }
+                }
+
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -311,7 +329,7 @@ fun SheetScreen(viewModel: MainViewModel) {
                     onSelect = { idx -> viewModel.updateSheetConfig(config.copy(overrides = ov.copy(twoFaIndex = idx))) }
                 )
                 ColumnOverrideRow(
-                    label = "Result (${BotConfig.SECOND_NAME_UI_LABEL} / \"${BotConfig.SECOND_NAME_LABEL}\")",
+                    label = "Result (${BotConfig.SECOND_NAME_UI_LABEL})",
                     resolvedIndex = cols.resultIndex,
                     isManual = ov.resultIndex != null,
                     headers = snapshot.headers,

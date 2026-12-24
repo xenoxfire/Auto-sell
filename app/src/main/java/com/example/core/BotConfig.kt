@@ -8,14 +8,14 @@ package com.example.core
  */
 object BotConfig {
     const val APP_NAME: String = "xeno auto"
-    const val APP_VERSION: String = "1.0.0"
+    const val APP_VERSION: String = "1.1.0"
 
     // Exact labels sent by the Telegram bot
     const val FIRST_NAME_LABEL: String = "First name"
     const val SECOND_NAME_LABEL: String = "Login"
 
-    // UI display name for SECOND_NAME_LABEL (the bot prints "Login", UI shows "Second name")
-    const val SECOND_NAME_UI_LABEL: String = "Second name"
+    // UI display name matches the bot's own label unchanged
+    const val SECOND_NAME_UI_LABEL: String = "Login"
 
     // Sheet defaults
     const val DEFAULT_TFA_HEADER: String = "2FA"
@@ -43,26 +43,31 @@ object BotConfig {
     // Timeout defaults (seconds)
     const val DEFAULT_BOT_REPLY_TIMEOUT_SEC: Int = 60
     const val DEFAULT_SHEET_TIMEOUT_SEC: Int = 20
+    const val DEFAULT_AUTO_LOGIN_TIMEOUT_SEC: Int = 10
+    const val DEFAULT_FULL_NAME_TIMEOUT_SEC: Int = 15
+
+    // Default auto-action button/field names (comma-separated)
+    const val DEFAULT_LOGIN_BUTTON_NAMES: String = "Log in, Login, Log In"
+    const val DEFAULT_FULL_NAME_LABELS: String = "Full name"
+    const val DEFAULT_NEXT_BUTTON_NAMES: String = "Next"
 
     /**
-     * Converts a raw label sent by the bot into the label displayed in the app UI.
+     * Returns the bot's own label unchanged for UI display (chips and logs).
      */
-    fun displayLabelFor(botKey: String): String {
-        val trimmed = botKey.trim()
-        return if (trimmed.equals(SECOND_NAME_LABEL, ignoreCase = true)) {
-            SECOND_NAME_UI_LABEL
-        } else {
-            trimmed
-        }
+    fun displayLabelFor(botKey: String): String = botKey.trim()
+
+    /**
+     * Checks whether a parsed bot key matches the "Login" result field
+     * written into the Sheet's Result column.
+     */
+    fun isSecondNameKey(botKey: String): Boolean {
+        return botKey.trim().equals(SECOND_NAME_LABEL, ignoreCase = true)
     }
 
     /**
-     * Checks whether a parsed bot key matches the "Second name" / "Login" result field
-     * that must be written into the Sheet's Result column.
+     * Splits a comma- or newline-separated list of configured names/labels into clean non-empty items.
      */
-    fun isSecondNameKey(botKey: String): Boolean {
-        val trimmed = botKey.trim()
-        return trimmed.equals(SECOND_NAME_LABEL, ignoreCase = true) ||
-            trimmed.equals(SECOND_NAME_UI_LABEL, ignoreCase = true)
+    fun parseNameList(raw: String): List<String> {
+        return raw.split(',', '\n').map { it.trim() }.filter { it.isNotEmpty() }
     }
 }

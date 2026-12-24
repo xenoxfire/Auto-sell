@@ -2,6 +2,7 @@ package com.example.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import com.example.core.ActiveRowState
 import com.example.core.AppSettings
 import com.example.core.BotConfig
 import com.example.core.BotProfile
@@ -14,9 +15,9 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 /**
- * Ultra-lightweight local persistence using SharedPreferences + org.json.
- * Stores TDLib credentials (session itself lives in filesDir/tdlib_db),
- * bot presets/commands, sheet config, settings, logs, and bubble position.
+ * Lightweight local persistence using SharedPreferences + org.json.
+ * Persists TDLib credentials, bot presets, sheet config, settings, active row,
+ * debounced logs (max 200 entries), and bubble position.
  */
 class PreferencesRepository(context: Context) {
     private val prefs: SharedPreferences =
@@ -34,6 +35,41 @@ class PreferencesRepository(context: Context) {
             .putString(KEY_TD_API_ID, creds.apiId.trim())
             .putString(KEY_TD_API_HASH, creds.apiHash.trim())
             .apply()
+    }
+
+    fun loadActiveRow(): ActiveRowState? {
+        val raw = prefs.getString(KEY_ACTIVE_ROW, null) ?: return null
+        return runCatching {
+            val obj = JSONObject(raw)
+            val row = obj.optInt("sheetRow", 0)
+            if (row < 1) return@runCatching null
+            ActiveRowState(
+                sheetRow = row,
+                colA = obj.optString("colA", ""),
+                colB = obj.optString("colB", ""),
+                twoFaSecret = obj.optString("twoFaSecret", ""),
+                secondName = obj.optString("secondName", ""),
+                payloadSent = obj.optBoolean("payloadSent", false),
+                isClosing = obj.optBoolean("isClosing", false)
+            )
+        }.getOrNull()
+    }
+
+    fun saveActiveRow(row: ActiveRowState?) {
+        if (row == null) {
+            prefs.edit().remove(KEY_ACTIVE_ROW).apply()
+            return
+        }
+        val obj = JSONObject().apply {
+            put("sheetRow", row.sheetRow)
+            put("colA", row.colA)
+            put("colB", row.colB)
+            put("twoFaSecret", row.twoFaSecret)
+            put("secondName", row.secondName)
+            put("payloadSent", row.payloadSent)
+            put("isClosing", row.isClosing)
+        }
+        prefs.edit().putString(KEY_ACTIVE_ROW, obj.toString()).apply()
     }
 
     fun loadBots(): List<BotProfile> {
@@ -166,11 +202,24 @@ class PreferencesRepository(context: Context) {
                     .coerceIn(BotConfig.MIN_BUBBLE_SIZE_DP, BotConfig.MAX_BUBBLE_SIZE_DP),
                 bubbleOpacity = obj.optDouble("bubbleOpacity", BotConfig.DEFAULT_BUBBLE_OPACITY.toDouble())
                     .toFloat().coerceIn(BotConfig.MIN_BUBBLE_OPACITY, BotConfig.MAX_BUBBLE_OPACITY),
+                showLockBubble = obj.optBoolean("showLockBubble", true),
                 send2faToBot = obj.optBoolean("send2faToBot", false),
+                askBeforeSending2fa = obj.optBoolean("askBeforeSending2fa", false),
                 botReplyTimeoutSec = obj.optInt("botReplyTimeoutSec", BotConfig.DEFAULT_BOT_REPLY_TIMEOUT_SEC)
                     .coerceIn(15, 180),
                 sheetTimeoutSec = obj.optInt("sheetTimeoutSec", BotConfig.DEFAULT_SHEET_TIMEOUT_SEC)
-                    .coerceIn(8, 60)
+                    .coerceIn(8, 60),
+                autoTapLoginEnabled = obj.optBoolean("autoTapLoginEnabled", true),
+                autoTapColAEnabled = obj.optBoolean("autoTapColAEnabled", true),
+                autoFillFullNameEnabled = obj.optBoolean("autoFillFullNameEnabled", true),
+                fallbackToFirstEmptyField = obj.optBoolean("fallbackToFirstEmptyField", false),
+                loginButtonNames = obj.optString("loginButtonNames", BotConfig.DEFAULT_LOGIN_BUTTON_NAMES),
+                fullNameFieldLabels = obj.optString("fullNameFieldLabels", BotConfig.DEFAULT_FULL_NAME_LABELS),
+                nextButtonNames = obj.optString("nextButtonNames", BotConfig.DEFAULT_NEXT_BUTTON_NAMES),
+                autoLoginTimeoutSec = obj.optInt("autoLoginTimeoutSec", BotConfig.DEFAULT_AUTO_LOGIN_TIMEOUT_SEC)
+                    .coerceIn(3, 30),
+                fullNameTimeoutSec = obj.optInt("fullNameTimeoutSec", BotConfig.DEFAULT_FULL_NAME_TIMEOUT_SEC)
+                    .coerceIn(3, 30)
             )
         }.getOrElse { AppSettings() }
     }
@@ -182,9 +231,20 @@ class PreferencesRepository(context: Context) {
             put("showKeys", keysArr)
             put("bubbleSizeDp", settings.bubbleSizeDp)
             put("bubbleOpacity", settings.bubbleOpacity.toDouble())
+            put("showLockBubble", settings.showLockBubble)
             put("send2faToBot", settings.send2faToBot)
+            put("askBeforeSending2fa", settings.askBeforeSending2fa)
             put("botReplyTimeoutSec", settings.botReplyTimeoutSec)
             put("sheetTimeoutSec", settings.sheetTimeoutSec)
+            put("autoTapLoginEnabled", settings.autoTapLoginEnabled)
+            put("autoTapColAEnabled", settings.autoTapColAEnabled)
+            put("autoFillFullNameEnabled", settings.autoFillFullNameEnabled)
+            put("fallbackToFirstEmptyField", settings.fallbackToFirstEmptyField)
+            put("loginButtonNames", settings.loginButtonNames)
+            put("fullNameFieldLabels", settings.fullNameFieldLabels)
+            put("nextButtonNames", settings.nextButtonNames)
+            put("autoLoginTimeoutSec", settings.autoLoginTimeoutSec)
+            put("fullNameTimeoutSec", settings.fullNameTimeoutSec)
         }
         prefs.edit().putString(KEY_SETTINGS, obj.toString()).apply()
     }
@@ -207,7 +267,7 @@ class PreferencesRepository(context: Context) {
                     )
                 )
             }
-            list.sortedBy { it.timestampMs }
+            list.sortedBy { it.timestampMs }.takeLast(MAX_STORED_LOGS)
         }.getOrElse { emptyList() }
     }
 
@@ -251,6 +311,7 @@ class PreferencesRepository(context: Context) {
         private const val PREFS_NAME = "xeno_auto_prefs"
         private const val KEY_TD_API_ID = "td_api_id"
         private const val KEY_TD_API_HASH = "td_api_hash"
+        private const val KEY_ACTIVE_ROW = "active_row_json"
         private const val KEY_BOTS = "bots_json"
         private const val KEY_ACTIVE_BOT_ID = "active_bot_id"
         private const val KEY_SHEET_CONFIG = "sheet_config_json"
@@ -259,6 +320,6 @@ class PreferencesRepository(context: Context) {
         private const val KEY_BUBBLE_X = "bubble_x"
         private const val KEY_BUBBLE_Y = "bubble_y"
         private const val KEY_BUBBLE_RIGHT = "bubble_right"
-        private const val MAX_STORED_LOGS = 400
+        const val MAX_STORED_LOGS = 200
     }
 }

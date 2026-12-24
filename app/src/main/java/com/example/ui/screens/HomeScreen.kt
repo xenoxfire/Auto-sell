@@ -39,6 +39,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -56,16 +57,20 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.R
 import com.example.core.BotConfig
+import com.example.core.GoogleSheetClient
+import com.example.core.TdAuthUiState
 import com.example.ui.MainViewModel
 import com.example.ui.components.AppIcons
 import com.example.ui.components.SectionCard
 import com.example.ui.components.StatusBadge
+import com.example.ui.theme.AmberContainer
 import com.example.ui.theme.AmberWarn
 import com.example.ui.theme.ElectricViolet
 import com.example.ui.theme.EmeraldOk
 import com.example.ui.theme.MonoFamily
 import com.example.ui.theme.NeonCyan
 import com.example.ui.theme.ObsidianBg
+import com.example.ui.theme.RoseContainer
 import com.example.ui.theme.RoseError
 import com.example.ui.theme.SlateBorder
 import com.example.ui.theme.SlateSurface
@@ -74,20 +79,38 @@ import com.example.ui.theme.TextSecondary
 import com.example.util.PermissionHelper
 
 @Composable
-fun HomeScreen(viewModel: MainViewModel) {
+fun HomeScreen(
+    viewModel: MainViewModel,
+    onOpenSheetTab: () -> Unit = {}
+) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
 
     val isRunning by viewModel.isServiceRunning.collectAsStateWithLifecycle()
     val perms by viewModel.permissions.collectAsStateWithLifecycle()
     val activeRow by viewModel.activeRow.collectAsStateWithLifecycle()
+    val sheetConfig by viewModel.sheetConfig.collectAsStateWithLifecycle()
     val sheetSnap by viewModel.sheetSnapshot.collectAsStateWithLifecycle()
     val bots by viewModel.bots.collectAsStateWithLifecycle()
     val activeBotId by viewModel.activeBotId.collectAsStateWithLifecycle()
     val pendingWrites by viewModel.pendingWritesCount.collectAsStateWithLifecycle()
+    val tgAuth by viewModel.tdAuthState.collectAsStateWithLifecycle()
 
-    val activeBot = bots.firstOrNull { it.id == activeBotId } ?: bots.firstOrNull()
-    val nextFreeRow = viewModel.computeNextFreeRow()
+    val hasScriptUrl = remember(sheetConfig.scriptUrl, sheetConfig.sheetUrl) {
+        GoogleSheetClient.isAppsScriptUrl(sheetConfig.scriptUrl) ||
+            GoogleSheetClient.isAppsScriptUrl(sheetConfig.sheetUrl)
+    }
+    val activeBot = remember(bots, activeBotId) {
+        bots.firstOrNull { it.id == activeBotId } ?: bots.firstOrNull()
+    }
+    val nextFreeRow = remember(sheetSnap, sheetConfig.statusCompleteText, sheetConfig.statusCancelText) {
+        GoogleSheetClient.findNextFreeRow(
+            rows = sheetSnap.rows,
+            statusColIndex = sheetSnap.resolvedColumns.statusIndex,
+            completeText = sheetConfig.statusCompleteText,
+            cancelText = sheetConfig.statusCancelText
+        )
+    }
 
     val notifLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestPermission()
@@ -108,10 +131,10 @@ fun HomeScreen(viewModel: MainViewModel) {
             .fillMaxSize()
             .widthIn(max = 640.dp),
         contentPadding = PaddingValues(16.dp),
-        verticalArrangement = Arrangement.spacedBy(14.dp)
+        verticalArrangement = Arrangement.spacedBy(12.dp)
     ) {
         // Branded Header
-        item {
+        item(key = "header") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 verticalAlignment = Alignment.CenterVertically
@@ -120,8 +143,8 @@ fun HomeScreen(viewModel: MainViewModel) {
                     painter = painterResource(R.drawable.ic_launcher_fg_art),
                     contentDescription = "Sheet Pilot logo",
                     modifier = Modifier
-                        .size(46.dp)
-                        .clip(RoundedCornerShape(13.dp))
+                        .size(44.dp)
+                        .clip(RoundedCornerShape(12.dp))
                 )
                 Spacer(Modifier.width(12.dp))
                 Column(modifier = Modifier.weight(1f)) {
@@ -131,7 +154,7 @@ fun HomeScreen(viewModel: MainViewModel) {
                         color = MaterialTheme.colorScheme.onBackground
                     )
                     Text(
-                        text = "Sheet Pilot · Floating Bot Automation",
+                        text = "Sheet Pilot · TDLib Floating Automation",
                         style = MaterialTheme.typography.bodySmall,
                         color = TextSecondary
                     )
@@ -145,8 +168,82 @@ fun HomeScreen(viewModel: MainViewModel) {
             }
         }
 
+        // One-tap Accessibility OFF banner
+        if (!perms.accessibilityEnabled) {
+            item(key = "banner_accessibility") {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable { PermissionHelper.openAccessibilitySettings(context) }
+                        .testTag("home_accessibility_banner"),
+                    shape = RoundedCornerShape(14.dp),
+                    color = AmberContainer,
+                    border = BorderStroke(1.dp, AmberWarn.copy(alpha = 0.6f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(Icons.Filled.Warning, contentDescription = null, tint = AmberWarn, modifier = Modifier.size(20.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Accessibility service is OFF",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = AmberWarn
+                            )
+                            Text(
+                                "Tap to enable auto-paste, auto-login, and reliable clipboard read.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        Text("Enable", style = MaterialTheme.typography.labelLarge, color = AmberWarn)
+                    }
+                }
+            }
+        }
+
+        // Red warning when Apps Script URL is missing (sheet writing disabled)
+        if (!hasScriptUrl) {
+            item(key = "banner_script_missing") {
+                Surface(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .clip(RoundedCornerShape(14.dp))
+                        .clickable(onClick = onOpenSheetTab)
+                        .testTag("home_script_warning_banner"),
+                    shape = RoundedCornerShape(14.dp),
+                    color = RoseContainer,
+                    border = BorderStroke(1.dp, RoseError.copy(alpha = 0.6f))
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        Icon(Icons.Filled.Warning, contentDescription = null, tint = RoseError, modifier = Modifier.size(20.dp))
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text(
+                                "Sheet writing is OFF: add Script URL",
+                                style = MaterialTheme.typography.titleSmall,
+                                color = RoseError
+                            )
+                            Text(
+                                "Tap to open the Sheet tab and paste your Apps Script /exec URL.",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurface
+                            )
+                        }
+                        Text("Fix", style = MaterialTheme.typography.labelLarge, color = RoseError)
+                    }
+                }
+            }
+        }
+
         // Hero Start/Stop Floating Button
-        item {
+        item(key = "hero") {
             val heroBorder by animateColorAsState(
                 targetValue = if (isRunning) RoseError.copy(alpha = 0.55f) else NeonCyan.copy(alpha = 0.55f),
                 label = "hero_border"
@@ -205,7 +302,7 @@ fun HomeScreen(viewModel: MainViewModel) {
                             onClick = { viewModel.toggleFloatingService(context) },
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .height(56.dp)
+                                .height(54.dp)
                                 .testTag("start_floating_button"),
                             shape = RoundedCornerShape(16.dp),
                             colors = ButtonDefaults.buttonColors(
@@ -230,7 +327,7 @@ fun HomeScreen(viewModel: MainViewModel) {
         }
 
         // Quick Status Tiles
-        item {
+        item(key = "metrics") {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
@@ -255,10 +352,9 @@ fun HomeScreen(viewModel: MainViewModel) {
                 )
             }
             Spacer(Modifier.height(4.dp))
-            val tgAuth by viewModel.tdAuthState.collectAsStateWithLifecycle()
             val tgLabel = when (tgAuth) {
-                is com.example.core.TdAuthUiState.Ready -> "TG Online"
-                is com.example.core.TdAuthUiState.Connecting -> "TG Connecting"
+                is TdAuthUiState.Ready -> "TG Online"
+                is TdAuthUiState.Connecting -> "TG Connecting"
                 else -> "TG Logged Out"
             }
             val botLabel = activeBot?.resolvedUsername?.takeIf { it.isNotBlank() }?.let { "@$it" }
@@ -271,23 +367,23 @@ fun HomeScreen(viewModel: MainViewModel) {
             )
         }
 
-        // Permission Checklist (One-Screen)
-        item {
+        // Permission Checklist
+        item(key = "permissions") {
+            val grantedCount = remember(perms) {
+                listOf(
+                    perms.overlayGranted,
+                    perms.accessibilityEnabled,
+                    perms.notificationsGranted,
+                    perms.batteryUnrestricted
+                ).count { it }
+            }
             SectionCard(
                 title = "Permission Checklist",
                 subtitle = if (perms.allGranted) "All 4 permissions ready" else "Tap any item to enable",
                 icon = AppIcons.ShieldCheck,
                 accent = if (perms.allGranted) EmeraldOk else AmberWarn,
                 trailing = {
-                    StatusBadge(
-                        text = if (perms.allGranted) "4 / 4" else listOf(
-                            perms.overlayGranted,
-                            perms.accessibilityEnabled,
-                            perms.notificationsGranted,
-                            perms.batteryUnrestricted
-                        ).count { it }.let { "$it / 4" },
-                        active = perms.allGranted
-                    )
+                    StatusBadge(text = "$grantedCount / 4", active = perms.allGranted)
                 }
             ) {
                 PermissionRow(
@@ -299,7 +395,7 @@ fun HomeScreen(viewModel: MainViewModel) {
                 )
                 PermissionRow(
                     title = "Accessibility service",
-                    detail = "Auto-pastes Column A & B into empty text fields",
+                    detail = "Auto-paste, auto-login, and reliable clipboard reads",
                     granted = perms.accessibilityEnabled,
                     onClick = { PermissionHelper.openAccessibilitySettings(context) },
                     testTag = "perm_accessibility"
@@ -328,7 +424,7 @@ fun HomeScreen(viewModel: MainViewModel) {
         }
 
         // Redmi / MIUI / HyperOS Guidance Card
-        item {
+        item(key = "miui") {
             SectionCard(
                 title = "Redmi / MIUI / HyperOS Tips",
                 subtitle = "Keep bubbles alive after clearing recents",
@@ -352,7 +448,17 @@ fun HomeScreen(viewModel: MainViewModel) {
                         shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(1.dp, SlateBorder)
                     ) {
-                        Text("Autostart", style = MaterialTheme.typography.labelLarge)
+                        Text("Autostart", style = MaterialTheme.typography.labelMedium)
+                    }
+                    OutlinedButton(
+                        onClick = { PermissionHelper.openBatteryOptimizationSettings(context) },
+                        modifier = Modifier
+                            .weight(1f)
+                            .testTag("miui_battery_button"),
+                        shape = RoundedCornerShape(12.dp),
+                        border = BorderStroke(1.dp, SlateBorder)
+                    ) {
+                        Text("Battery", style = MaterialTheme.typography.labelMedium)
                     }
                     OutlinedButton(
                         onClick = { PermissionHelper.openMiuiPopupPermissions(context) },
@@ -362,14 +468,14 @@ fun HomeScreen(viewModel: MainViewModel) {
                         shape = RoundedCornerShape(12.dp),
                         border = BorderStroke(1.dp, SlateBorder)
                     ) {
-                        Text("Pop-up Perms", style = MaterialTheme.typography.labelLarge)
+                        Text("Pop-up", style = MaterialTheme.typography.labelMedium)
                     }
                 }
             }
         }
 
         // Compact Bubble Guide
-        item {
+        item(key = "legend") {
             SectionCard(
                 title = "Bubble Quick Guide",
                 icon = AppIcons.Layers,
@@ -377,25 +483,20 @@ fun HomeScreen(viewModel: MainViewModel) {
             ) {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     BubbleLegend("☯", "Copy 6-digit 2FA code + countdown · Long-press to stop")
-                    BubbleLegend("👥", "Pick next free row, auto-paste A & B, send bot commands")
-                    BubbleLegend("🔒", "Copy 2FA secret (or confirm & send to bot if enabled)")
-                    BubbleLegend("📨", "Send full clipboard (3000+ words) & switch ❎ → ✅")
-                    BubbleLegend("❎ / ✅", "Cancel or Complete active row with timestamp")
+                    BubbleLegend("👥", "Next row + auto-paste + Log in + tap Col A + bot commands")
+                    BubbleLegend("🔒", "Copy 2FA secret (and send to bot if enabled)")
+                    BubbleLegend("📨", "Send EXACT clipboard to bot & sheet · switches ❎ → ✅")
+                    BubbleLegend("❎ / ✅", "Clear chips & close active row with timestamp")
                 }
             }
         }
 
-        item { Spacer(Modifier.height(12.dp)) }
+        item(key = "spacer") { Spacer(Modifier.height(12.dp)) }
     }
 }
 
 @Composable
-private fun MetricTile(
-    label: String,
-    value: String,
-    accent: Color,
-    modifier: Modifier = Modifier
-) {
+private fun MetricTile(label: String, value: String, accent: Color, modifier: Modifier = Modifier) {
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(14.dp),
@@ -406,16 +507,8 @@ private fun MetricTile(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 12.dp),
             verticalArrangement = Arrangement.spacedBy(2.dp)
         ) {
-            Text(
-                text = label,
-                style = MaterialTheme.typography.labelSmall,
-                color = TextSecondary
-            )
-            Text(
-                text = value,
-                style = MaterialTheme.typography.headlineSmall.copy(fontFamily = MonoFamily),
-                color = accent
-            )
+            Text(label, style = MaterialTheme.typography.labelSmall, color = TextSecondary)
+            Text(value, style = MaterialTheme.typography.headlineSmall.copy(fontFamily = MonoFamily), color = accent)
         }
     }
 }
@@ -436,10 +529,7 @@ private fun PermissionRow(
             .testTag(testTag),
         shape = RoundedCornerShape(12.dp),
         color = SlateSurfaceHigh,
-        border = BorderStroke(
-            1.dp,
-            if (granted) EmeraldOk.copy(alpha = 0.35f) else SlateBorder
-        )
+        border = BorderStroke(1.dp, if (granted) EmeraldOk.copy(alpha = 0.35f) else SlateBorder)
     ) {
         Row(
             modifier = Modifier.padding(horizontal = 12.dp, vertical = 11.dp),
@@ -461,16 +551,8 @@ private fun PermissionRow(
             }
             Spacer(Modifier.width(12.dp))
             Column(modifier = Modifier.weight(1f)) {
-                Text(
-                    text = title,
-                    style = MaterialTheme.typography.titleSmall,
-                    color = MaterialTheme.colorScheme.onSurface
-                )
-                Text(
-                    text = detail,
-                    style = MaterialTheme.typography.bodySmall,
-                    color = TextSecondary
-                )
+                Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
+                Text(detail, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
             }
             Text(
                 text = if (granted) "OK" else "Enable",
@@ -491,11 +573,7 @@ private fun GuideStep(number: String, text: String) {
                 .background(ElectricViolet.copy(alpha = 0.2f)),
             contentAlignment = Alignment.Center
         ) {
-            Text(
-                text = number,
-                style = MaterialTheme.typography.labelSmall,
-                color = ElectricViolet
-            )
+            Text(number, style = MaterialTheme.typography.labelSmall, color = ElectricViolet)
         }
         Text(
             text = text,
@@ -508,15 +586,8 @@ private fun GuideStep(number: String, text: String) {
 
 @Composable
 private fun BubbleLegend(emoji: String, text: String) {
-    Row(
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(10.dp)
-    ) {
+    Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(text = emoji, fontSize = 18.sp, modifier = Modifier.width(42.dp))
-        Text(
-            text = text,
-            style = MaterialTheme.typography.bodySmall,
-            color = MaterialTheme.colorScheme.onSurfaceVariant
-        )
+        Text(text, style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
     }
 }

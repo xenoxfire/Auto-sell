@@ -119,9 +119,21 @@ data class AppSettings(
     val showKeys: List<String> = BotConfig.DEFAULT_SHOW_KEYS,
     val bubbleSizeDp: Int = BotConfig.DEFAULT_BUBBLE_SIZE_DP,
     val bubbleOpacity: Float = BotConfig.DEFAULT_BUBBLE_OPACITY,
+    val showLockBubble: Boolean = true,
     val send2faToBot: Boolean = false,
+    val askBeforeSending2fa: Boolean = false,
     val botReplyTimeoutSec: Int = BotConfig.DEFAULT_BOT_REPLY_TIMEOUT_SEC,
-    val sheetTimeoutSec: Int = BotConfig.DEFAULT_SHEET_TIMEOUT_SEC
+    val sheetTimeoutSec: Int = BotConfig.DEFAULT_SHEET_TIMEOUT_SEC,
+    // Auto actions
+    val autoTapLoginEnabled: Boolean = true,
+    val autoTapColAEnabled: Boolean = true,
+    val autoFillFullNameEnabled: Boolean = true,
+    val fallbackToFirstEmptyField: Boolean = false,
+    val loginButtonNames: String = BotConfig.DEFAULT_LOGIN_BUTTON_NAMES,
+    val fullNameFieldLabels: String = BotConfig.DEFAULT_FULL_NAME_LABELS,
+    val nextButtonNames: String = BotConfig.DEFAULT_NEXT_BUTTON_NAMES,
+    val autoLoginTimeoutSec: Int = BotConfig.DEFAULT_AUTO_LOGIN_TIMEOUT_SEC,
+    val fullNameTimeoutSec: Int = BotConfig.DEFAULT_FULL_NAME_TIMEOUT_SEC
 )
 
 data class SheetWriteTask(

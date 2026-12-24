@@ -60,6 +60,7 @@ import com.example.ui.components.AppIcons
 import com.example.ui.components.SectionCard
 import com.example.ui.theme.AmberWarn
 import com.example.ui.theme.ElectricViolet
+import com.example.ui.theme.EmeraldOk
 import com.example.ui.theme.MonoFamily
 import com.example.ui.theme.NeonCyan
 import com.example.ui.theme.ObsidianBg
@@ -81,32 +82,115 @@ fun SettingsScreen(viewModel: MainViewModel) {
         contentPadding = PaddingValues(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        item {
+        item(key = "header") {
             Text(
                 text = "Settings",
                 style = MaterialTheme.typography.headlineLarge,
                 color = MaterialTheme.colorScheme.onBackground
             )
             Text(
-                text = "Configure reply chips, floating bubble style, 2FA behavior, and safety timeouts.",
+                text = "Auto actions, reply chips, floating bubbles, 2FA options, and timeouts.",
                 style = MaterialTheme.typography.bodySmall,
                 color = TextSecondary
             )
         }
 
+        // Auto Actions Card (Item 1 & 2)
+        item(key = "auto_actions") {
+            SectionCard(
+                title = "Auto Actions",
+                subtitle = "Event-driven Accessibility clicking & filling with short retry",
+                icon = AppIcons.Bolt,
+                accent = EmeraldOk
+            ) {
+                ToggleRow(
+                    title = "Auto-tap \"Log in\" after 👥 paste",
+                    subtitle = "Clicks matching button with gesture fallback",
+                    checked = settings.autoTapLoginEnabled,
+                    onCheckedChange = { viewModel.updateSettings(settings.copy(autoTapLoginEnabled = it)) },
+                    testTag = "auto_tap_login_switch"
+                )
+                ToggleRow(
+                    title = "Auto-tap Column A text after Log in",
+                    subtitle = "Waits for page load and taps matching text",
+                    checked = settings.autoTapColAEnabled,
+                    enabled = settings.autoTapLoginEnabled,
+                    onCheckedChange = { viewModel.updateSettings(settings.copy(autoTapColAEnabled = it)) },
+                    testTag = "auto_tap_cola_switch"
+                )
+                OutlinedTextField(
+                    value = settings.loginButtonNames,
+                    onValueChange = { viewModel.updateSettings(settings.copy(loginButtonNames = it)) },
+                    label = { Text("Log in button names (comma separated)") },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFamily),
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                )
+                SliderRow(
+                    label = "Auto-login safety limit",
+                    value = settings.autoLoginTimeoutSec,
+                    range = 3f..30f,
+                    unit = "s",
+                    accent = EmeraldOk,
+                    onChange = { viewModel.updateSettings(settings.copy(autoLoginTimeoutSec = it)) }
+                )
+
+                ToggleRow(
+                    title = "Auto-fill \"Full name\" & tap \"Next\"",
+                    subtitle = "Triggers when bot reply contains Login",
+                    checked = settings.autoFillFullNameEnabled,
+                    onCheckedChange = { viewModel.updateSettings(settings.copy(autoFillFullNameEnabled = it)) },
+                    testTag = "auto_fill_fullname_switch"
+                )
+                ToggleRow(
+                    title = "Fallback to first empty field",
+                    subtitle = "Only used if no labeled \"Full name\" field appears",
+                    checked = settings.fallbackToFirstEmptyField,
+                    enabled = settings.autoFillFullNameEnabled,
+                    onCheckedChange = { viewModel.updateSettings(settings.copy(fallbackToFirstEmptyField = it)) },
+                    testTag = "fallback_empty_field_switch"
+                )
+                OutlinedTextField(
+                    value = settings.fullNameFieldLabels,
+                    onValueChange = { viewModel.updateSettings(settings.copy(fullNameFieldLabels = it)) },
+                    label = { Text("Full name field labels (comma separated)") },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFamily),
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                )
+                OutlinedTextField(
+                    value = settings.nextButtonNames,
+                    onValueChange = { viewModel.updateSettings(settings.copy(nextButtonNames = it)) },
+                    label = { Text("Next button names (comma separated)") },
+                    singleLine = true,
+                    textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = MonoFamily),
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(12.dp)
+                )
+                SliderRow(
+                    label = "Full name wait limit",
+                    value = settings.fullNameTimeoutSec,
+                    range = 3f..30f,
+                    unit = "s",
+                    accent = NeonCyan,
+                    onChange = { viewModel.updateSettings(settings.copy(fullNameTimeoutSec = it)) }
+                )
+            }
+        }
+
         // Show Keys List (Bot Replies -> Chips)
-        item {
+        item(key = "show_keys") {
             SectionCard(
                 title = "Show Keys (Reply Chips)",
-                subtitle = "Only monospace values for these keys appear beside bubbles. \"${BotConfig.SECOND_NAME_LABEL}\" is shown as \"${BotConfig.SECOND_NAME_UI_LABEL}\".",
+                subtitle = "Only monospace values for these keys appear beside bubbles.",
                 icon = AppIcons.CodeBlock,
                 accent = NeonCyan,
                 trailing = {
                     TextButton(onClick = {
                         viewModel.updateSettings(settings.copy(showKeys = BotConfig.DEFAULT_SHOW_KEYS))
-                    }) {
-                        Text("Reset")
-                    }
+                    }) { Text("Reset") }
                 }
             ) {
                 FlowRow(
@@ -114,8 +198,6 @@ fun SettingsScreen(viewModel: MainViewModel) {
                     verticalArrangement = Arrangement.spacedBy(4.dp)
                 ) {
                     settings.showKeys.forEach { key ->
-                        val uiLabel = BotConfig.displayLabelFor(key)
-                        val chipText = if (uiLabel != key) "$key → $uiLabel" else key
                         InputChip(
                             selected = true,
                             onClick = {
@@ -125,16 +207,12 @@ fun SettingsScreen(viewModel: MainViewModel) {
                             },
                             label = {
                                 Text(
-                                    text = chipText,
+                                    text = BotConfig.displayLabelFor(key),
                                     style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFamily)
                                 )
                             },
                             trailingIcon = {
-                                Icon(
-                                    imageVector = Icons.Filled.Close,
-                                    contentDescription = "Remove $key",
-                                    modifier = Modifier.size(16.dp)
-                                )
+                                Icon(Icons.Filled.Close, contentDescription = "Remove $key", modifier = Modifier.size(16.dp))
                             },
                             colors = InputChipDefaults.inputChipColors(
                                 selectedContainerColor = NeonCyan.copy(alpha = 0.16f),
@@ -172,10 +250,7 @@ fun SettingsScreen(viewModel: MainViewModel) {
                             .height(52.dp)
                             .testTag("add_show_key_button"),
                         shape = RoundedCornerShape(12.dp),
-                        colors = ButtonDefaults.buttonColors(
-                            containerColor = NeonCyan,
-                            contentColor = ObsidianBg
-                        )
+                        colors = ButtonDefaults.buttonColors(containerColor = NeonCyan, contentColor = ObsidianBg)
                     ) {
                         Icon(Icons.Filled.Add, contentDescription = "Add key")
                     }
@@ -183,35 +258,35 @@ fun SettingsScreen(viewModel: MainViewModel) {
             }
         }
 
-        // Bubble Size & Opacity with Live Preview
-        item {
+        // Bubble Size, Opacity & Show 🔒 Switch
+        item(key = "bubbles") {
             SectionCard(
                 title = "Floating Bubbles",
-                subtitle = "Changes apply instantly even while floating",
+                subtitle = "Changes apply live while floating",
                 icon = AppIcons.Layers,
                 accent = ElectricViolet
             ) {
-                // Live Bubble Row Preview
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
                     shape = RoundedCornerShape(14.dp),
                     color = ObsidianBg,
                     border = BorderStroke(1.dp, SlateBorder)
                 ) {
+                    val previewItems = buildList {
+                        add("☯" to NeonCyan)
+                        add("👥" to ElectricViolet)
+                        if (settings.showLockBubble) add("🔒" to AmberWarn)
+                        add("📨" to Color(0xFF38BDF8))
+                    }
                     Row(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .padding(vertical = 16.dp)
+                            .padding(vertical = 14.dp)
                             .alpha(settings.bubbleOpacity),
                         horizontalArrangement = Arrangement.spacedBy(12.dp, Alignment.CenterHorizontally),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        listOf(
-                            "☯" to NeonCyan,
-                            "👥" to ElectricViolet,
-                            "🔒" to AmberWarn,
-                            "📨" to Color(0xFF38BDF8)
-                        ).forEach { (emoji, ring) ->
+                        previewItems.forEach { (emoji, ring) ->
                             Box(
                                 modifier = Modifier
                                     .size(settings.bubbleSizeDp.dp)
@@ -226,34 +301,25 @@ fun SettingsScreen(viewModel: MainViewModel) {
                     }
                 }
 
-                Column {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text("Bubble Size", style = MaterialTheme.typography.titleSmall)
-                        Text(
-                            "${settings.bubbleSizeDp} dp",
-                            style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFamily),
-                            color = NeonCyan
-                        )
-                    }
-                    Slider(
-                        value = settings.bubbleSizeDp.toFloat(),
-                        onValueChange = {
-                            viewModel.updateSettings(settings.copy(bubbleSizeDp = it.roundToInt()))
-                        },
-                        valueRange = BotConfig.MIN_BUBBLE_SIZE_DP.toFloat()..BotConfig.MAX_BUBBLE_SIZE_DP.toFloat(),
-                        colors = SliderDefaults.colors(thumbColor = NeonCyan, activeTrackColor = NeonCyan),
-                        modifier = Modifier.testTag("bubble_size_slider")
-                    )
-                }
+                ToggleRow(
+                    title = "Show 🔒 bubble",
+                    subtitle = "Hide if you only use ☯ for 6-digit TOTP codes",
+                    checked = settings.showLockBubble,
+                    onCheckedChange = { viewModel.updateSettings(settings.copy(showLockBubble = it)) },
+                    testTag = "show_lock_bubble_switch"
+                )
+
+                SliderRow(
+                    label = "Bubble Size",
+                    value = settings.bubbleSizeDp,
+                    range = BotConfig.MIN_BUBBLE_SIZE_DP.toFloat()..BotConfig.MAX_BUBBLE_SIZE_DP.toFloat(),
+                    unit = " dp",
+                    accent = NeonCyan,
+                    onChange = { viewModel.updateSettings(settings.copy(bubbleSizeDp = it)) }
+                )
 
                 Column {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
+                    Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
                         Text("Bubble Opacity", style = MaterialTheme.typography.titleSmall)
                         Text(
                             "${(settings.bubbleOpacity * 100).roundToInt()}%",
@@ -263,9 +329,7 @@ fun SettingsScreen(viewModel: MainViewModel) {
                     }
                     Slider(
                         value = settings.bubbleOpacity,
-                        onValueChange = {
-                            viewModel.updateSettings(settings.copy(bubbleOpacity = it))
-                        },
+                        onValueChange = { viewModel.updateSettings(settings.copy(bubbleOpacity = it)) },
                         valueRange = BotConfig.MIN_BUBBLE_OPACITY..BotConfig.MAX_BUBBLE_OPACITY,
                         colors = SliderDefaults.colors(thumbColor = ElectricViolet, activeTrackColor = ElectricViolet),
                         modifier = Modifier.testTag("bubble_opacity_slider")
@@ -274,102 +338,65 @@ fun SettingsScreen(viewModel: MainViewModel) {
             }
         }
 
-        // 2FA Security Option
-        item {
+        // 2FA Options (Copy + Send simultaneously, optional confirmation)
+        item(key = "tfa") {
             SectionCard(
                 title = "2FA Option",
                 icon = Icons.Filled.Lock,
                 accent = AmberWarn
             ) {
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Column(modifier = Modifier.weight(1f)) {
-                        Text(
-                            text = "Send 2FA secret to bot",
-                            style = MaterialTheme.typography.titleSmall,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Text(
-                            text = if (settings.send2faToBot) {
-                                "ON: Tapping 🔒 asks confirmation, then sends secret to bot."
-                            } else {
-                                "OFF (default): Tapping 🔒 copies the active row's 2FA secret to clipboard."
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = TextSecondary
-                        )
-                    }
-                    Spacer(Modifier.width(12.dp))
-                    Switch(
-                        checked = settings.send2faToBot,
-                        onCheckedChange = {
-                            viewModel.updateSettings(settings.copy(send2faToBot = it))
-                        },
-                        modifier = Modifier.testTag("send_2fa_switch"),
-                        colors = SwitchDefaults.colors(checkedTrackColor = AmberWarn, checkedThumbColor = ObsidianBg)
-                    )
-                }
+                ToggleRow(
+                    title = "Send 2FA secret to bot",
+                    subtitle = if (settings.send2faToBot) {
+                        "ON: tapping 🔒 copies the secret AND sends it to the bot at the same time."
+                    } else {
+                        "OFF (default): tapping 🔒 only copies the active row's 2FA secret."
+                    },
+                    checked = settings.send2faToBot,
+                    onCheckedChange = { viewModel.updateSettings(settings.copy(send2faToBot = it)) },
+                    accent = AmberWarn,
+                    testTag = "send_2fa_switch"
+                )
+                ToggleRow(
+                    title = "Ask before sending",
+                    subtitle = "Show a confirmation dialog before 🔒 sends the secret to the bot",
+                    checked = settings.askBeforeSending2fa,
+                    enabled = settings.send2faToBot,
+                    onCheckedChange = { viewModel.updateSettings(settings.copy(askBeforeSending2fa = it)) },
+                    accent = AmberWarn,
+                    testTag = "ask_before_send_2fa_switch"
+                )
             }
         }
 
-        // Timeouts
-        item {
+        // Network Timeouts
+        item(key = "timeouts") {
             SectionCard(
                 title = "Timeouts",
-                subtitle = "Bot command chaining is event-driven; reply timeout is only a safety net",
+                subtitle = "Bot reply chaining is event-driven; timeout is a safety net",
                 icon = Icons.Filled.Settings,
                 accent = NeonCyan
             ) {
-                Column {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text("Bot Reply Safety Timeout", style = MaterialTheme.typography.titleSmall)
-                        Text(
-                            "${settings.botReplyTimeoutSec}s",
-                            style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFamily),
-                            color = NeonCyan
-                        )
-                    }
-                    Slider(
-                        value = settings.botReplyTimeoutSec.toFloat(),
-                        onValueChange = {
-                            viewModel.updateSettings(settings.copy(botReplyTimeoutSec = it.roundToInt()))
-                        },
-                        valueRange = 15f..120f,
-                        colors = SliderDefaults.colors(thumbColor = NeonCyan, activeTrackColor = NeonCyan)
-                    )
-                }
-
-                Column {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween
-                    ) {
-                        Text("Sheet Request Timeout", style = MaterialTheme.typography.titleSmall)
-                        Text(
-                            "${settings.sheetTimeoutSec}s",
-                            style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFamily),
-                            color = ElectricViolet
-                        )
-                    }
-                    Slider(
-                        value = settings.sheetTimeoutSec.toFloat(),
-                        onValueChange = {
-                            viewModel.updateSettings(settings.copy(sheetTimeoutSec = it.roundToInt()))
-                        },
-                        valueRange = 8f..45f,
-                        colors = SliderDefaults.colors(thumbColor = ElectricViolet, activeTrackColor = ElectricViolet)
-                    )
-                }
+                SliderRow(
+                    label = "Bot Reply Safety Timeout",
+                    value = settings.botReplyTimeoutSec,
+                    range = 15f..120f,
+                    unit = "s",
+                    accent = NeonCyan,
+                    onChange = { viewModel.updateSettings(settings.copy(botReplyTimeoutSec = it)) }
+                )
+                SliderRow(
+                    label = "Sheet Request Timeout",
+                    value = settings.sheetTimeoutSec,
+                    range = 8f..45f,
+                    unit = "s",
+                    accent = ElectricViolet,
+                    onChange = { viewModel.updateSettings(settings.copy(sheetTimeoutSec = it)) }
+                )
             }
         }
 
-        // About Card
-        item {
+        item(key = "about") {
             Surface(
                 modifier = Modifier.fillMaxWidth(),
                 shape = RoundedCornerShape(14.dp),
@@ -390,7 +417,7 @@ fun SettingsScreen(viewModel: MainViewModel) {
                         )
                     }
                     Text(
-                        text = "RFC 6238",
+                        text = "TDLib · arm64",
                         style = MaterialTheme.typography.labelSmall.copy(fontFamily = MonoFamily),
                         color = NeonCyan
                     )
@@ -398,6 +425,64 @@ fun SettingsScreen(viewModel: MainViewModel) {
             }
         }
 
-        item { Spacer(Modifier.height(12.dp)) }
+        item(key = "spacer") { Spacer(Modifier.height(12.dp)) }
+    }
+}
+
+@Composable
+private fun ToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit,
+    enabled: Boolean = true,
+    accent: Color = NeonCyan,
+    testTag: String = ""
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .alpha(if (enabled) 1f else 0.5f),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(title, style = MaterialTheme.typography.titleSmall, color = MaterialTheme.colorScheme.onSurface)
+            Text(subtitle, style = MaterialTheme.typography.bodySmall, color = TextSecondary)
+        }
+        Spacer(Modifier.width(12.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            enabled = enabled,
+            modifier = if (testTag.isNotEmpty()) Modifier.testTag(testTag) else Modifier,
+            colors = SwitchDefaults.colors(checkedTrackColor = accent, checkedThumbColor = ObsidianBg)
+        )
+    }
+}
+
+@Composable
+private fun SliderRow(
+    label: String,
+    value: Int,
+    range: ClosedFloatingPointRange<Float>,
+    unit: String,
+    accent: Color,
+    onChange: (Int) -> Unit
+) {
+    Column {
+        Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.SpaceBetween) {
+            Text(label, style = MaterialTheme.typography.titleSmall)
+            Text(
+                "$value$unit",
+                style = MaterialTheme.typography.labelMedium.copy(fontFamily = MonoFamily),
+                color = accent
+            )
+        }
+        Slider(
+            value = value.toFloat(),
+            onValueChange = { onChange(it.roundToInt()) },
+            valueRange = range,
+            colors = SliderDefaults.colors(thumbColor = accent, activeTrackColor = accent)
+        )
     }
 }

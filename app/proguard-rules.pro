@@ -1,6 +1,7 @@
-# Keep Android Services referenced by Manifest
+# Keep Android Services & transparent clipboard reader referenced by Manifest
 -keep class com.example.service.FloatingBubbleService { *; }
 -keep class com.example.service.AutoPasteAccessibilityService { *; }
+-keep class com.example.service.ClipboardReaderActivity { *; }
 -keep class com.example.SheetPilotApp { *; }
 
 # Keep TDLib JNI bridge and generated TdApi classes
@@ -15,6 +16,6 @@
 -keepclassmembers class kotlinx.coroutines.** { volatile <fields>; }
 -dontwarn kotlin.Metadata
 
-# Preserve line numbers for readable crash reports without bloat
+# Preserve minimal line numbers
 -keepattributes SourceFile,LineNumberTable
 -renamesourcefileattribute SourceFile

@@ -108,4 +108,23 @@ class SheetPilotCoreTest {
         assertEquals(12, com.example.core.TdLibClient.extractFloodWaitSeconds("FLOOD_WAIT_12"))
         assertEquals(null, com.example.core.TdLibClient.extractFloodWaitSeconds("400: CHAT_ID_INVALID"))
     }
+
+    @Test
+    fun automation_loginLabelAndMatchingHelpers() {
+        assertEquals("Login", BotConfig.SECOND_NAME_UI_LABEL)
+        assertEquals("Login", BotConfig.displayLabelFor("Login"))
+        assertEquals("First name", BotConfig.displayLabelFor("  First name  "))
+
+        val parsed = BotConfig.parseNameList("Log in, Login\n Log In , ,  ")
+        assertEquals(listOf("Log in", "Login", "Log In"), parsed)
+
+        assertEquals(
+            "938383",
+            com.example.service.AutoPasteAccessibilityService.normalizeCompact(" 938 383\n")
+        )
+        assertEquals(
+            "login",
+            com.example.service.AutoPasteAccessibilityService.normalizeCompact("Log In")
+        )
+    }
 }

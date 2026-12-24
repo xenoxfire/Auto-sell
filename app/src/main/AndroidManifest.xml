@@ -2,7 +2,7 @@
 <manifest xmlns:android="http://schemas.android.com/apk/res/android"
     xmlns:tools="http://schemas.android.com/tools">
 
-    <!-- Network for Telegram Bot API & Google Sheets -->
+    <!-- Network for TDLib Telegram user client & Google Sheets -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
 
@@ -39,6 +39,15 @@
             </intent-filter>
         </activity>
 
+        <!-- Tiny transparent focusable activity for reliable Android 10+ clipboard read fallback -->
+        <activity
+            android:name=".service.ClipboardReaderActivity"
+            android:exported="false"
+            android:excludeFromRecents="true"
+            android:noHistory="true"
+            android:taskAffinity=""
+            android:theme="@style/Theme.TransparentClipboardReader" />
+
         <!-- Persistent floating bubble overlay service -->
         <service
             android:name=".service.FloatingBubbleService"
@@ -48,10 +57,10 @@
             android:foregroundServiceType="specialUse">
             <property
                 android:name="android.app.PROPERTY_SPECIAL_USE_FGS_SUBTYPE"
-                android:value="User-initiated floating automation overlay bubbles for clipboard, 2FA, Telegram bot, and spreadsheet workflow control." />
+                android:value="User-initiated floating automation overlay bubbles for clipboard, 2FA, Telegram, and spreadsheet workflow control." />
         </service>
 
-        <!-- Accessibility service for auto-pasting into empty editable fields (incl. browsers & WebViews) -->
+        <!-- Accessibility service for auto-paste and auto-tap across apps, browsers, and WebViews -->
         <service
             android:name=".service.AutoPasteAccessibilityService"
             android:exported="true"

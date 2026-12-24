@@ -18,6 +18,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.IBinder
 import android.os.Looper
+import android.text.TextUtils
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
@@ -46,15 +47,11 @@ import kotlinx.coroutines.launch
 import kotlin.math.abs
 
 /**
- * Foreground overlay service showing ONE draggable window with a column of dark neon-ringed
- * emoji bubbles and monospace reply chips beside them.
- *
- * Bubble order (top to bottom):
- *   ☯ (TOTP copy + countdown; LONG-PRESS stops everything)
- *   👥 (Next row + auto-paste Col A/B + start bot commands)
- *   🔒 (Copy 2FA secret or ask confirm to send to bot)
- *   📨 (Send ALL clipboard text to bot + sheet; turns ❎ -> ✅)
- *   ❎ / ✅ (Hidden until 👥 tapped)
+ * Persistent foreground overlay service using TWO separate WRAP_CONTENT windows:
+ * 1) bubbleWindow: ONLY the draggable vertical column of round dark neon bubbles.
+ * 2) chipWindow:   ONLY the reply chips, added when chips exist and REMOVED when empty,
+ *                  positioned next to the bubbles and following drag/snap smoothly.
+ * Every empty pixel outside a bubble or chip passes touches straight through to the app underneath.
  */
 class FloatingBubbleService : Service() {
 
@@ -63,18 +60,24 @@ class FloatingBubbleService : Service() {
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
     private val mainHandler = Handler(Looper.getMainLooper())
 
-    private var overlayRoot: LinearLayout? = null
-    private var bubbleColumn: LinearLayout? = null
-    private var chipColumn: LinearLayout? = null
-    private var layoutParams: WindowManager.LayoutParams? = null
+    // Window 1: Bubbles only
+    private var bubbleRoot: LinearLayout? = null
+    private var bubbleParams: WindowManager.LayoutParams? = null
+
+    // Window 2: Chips only (added only when non-empty, removed when empty)
+    private var chipRoot: LinearLayout? = null
+    private var chipParams: WindowManager.LayoutParams? = null
+    private var isChipWindowAdded = false
+
+    // Optional confirmation dialog overlay (only when "Ask before sending" is ON)
     private var confirmOverlay: View? = null
 
     private var totpBubble: FrameLayout? = null
-    private var totpIcon: TextView? = null
     private var totpBadge: TextView? = null
     private var nextRowBubble: FrameLayout? = null
     private var lockBubble: FrameLayout? = null
     private var sendBubble: FrameLayout? = null
+    private var sendBadge: TextView? = null
     private var actionBubble: FrameLayout? = null
     private var actionIcon: TextView? = null
 
@@ -92,7 +95,7 @@ class FloatingBubbleService : Service() {
 
         createNotificationChannel()
         startForegroundSafe()
-        setupOverlayWindow()
+        setupBubbleWindow()
         observeEngineState()
         engine.setServiceRunning(true)
     }
@@ -110,7 +113,8 @@ class FloatingBubbleService : Service() {
     override fun onDestroy() {
         super.onDestroy()
         edgeAnimator?.cancel()
-        removeOverlayWindow()
+        removeChipWindow()
+        removeBubbleWindow()
         removeConfirmOverlay()
         serviceScope.cancel()
         engine.setServiceRunning(false)
@@ -179,25 +183,20 @@ class FloatingBubbleService : Service() {
     }
 
     // -------------------------------------------------------------------------
-    // ONE Overlay Window: Bubbles + Side Monospace Chips
+    // Window 1: Bubbles ONLY
     // -------------------------------------------------------------------------
 
-    private fun setupOverlayWindow() {
+    private fun overlayWindowType(): Int {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
+        } else {
+            @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE
+        }
+    }
+
+    private fun setupBubbleWindow() {
         val (savedX, savedY, savedRight) = engine.prefs.loadBubblePosition()
         snappedRight = savedRight
-
-        val root = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.TOP
-            clipChildren = false
-            clipToPadding = false
-        }
-
-        val chips = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = if (snappedRight) Gravity.END else Gravity.START
-            setPadding(dp(4), dp(2), dp(4), dp(2))
-        }
 
         val bubbles = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
@@ -206,39 +205,44 @@ class FloatingBubbleService : Service() {
             clipToPadding = false
         }
 
-        val (bTotp, tvTotpIcon, tvTotpBadge) = createBubbleView(
+        val (bTotp, tvTotpBadge) = createBubbleView(
             emoji = "☯",
-            ringColor = Color.parseColor("#22D3EE"), // Neon cyan
-            showBadge = true
+            ringColor = Color.parseColor("#22D3EE"),
+            badgeColor = Color.parseColor("#22D3EE"),
+            badgeTextColor = Color.parseColor("#090C14"),
+            withBadge = true
         )
         totpBubble = bTotp
-        totpIcon = tvTotpIcon
         totpBadge = tvTotpBadge
 
-        val (bNext, _, _) = createBubbleView(
+        val (bNext, _) = createBubbleView(
             emoji = "👥",
-            ringColor = Color.parseColor("#8B5CF6") // Electric violet
+            ringColor = Color.parseColor("#8B5CF6")
         )
         nextRowBubble = bNext
 
-        val (bLock, _, _) = createBubbleView(
+        val (bLock, _) = createBubbleView(
             emoji = "🔒",
-            ringColor = Color.parseColor("#F59E0B") // Amber gold
+            ringColor = Color.parseColor("#F59E0B")
         )
         lockBubble = bLock
 
-        val (bSend, _, _) = createBubbleView(
+        val (bSend, tvSendBadge) = createBubbleView(
             emoji = "📨",
-            ringColor = Color.parseColor("#38BDF8") // Sky cyan
+            ringColor = Color.parseColor("#38BDF8"),
+            badgeColor = Color.parseColor("#F59E0B"),
+            badgeTextColor = Color.parseColor("#090C14"),
+            withBadge = true
         )
         sendBubble = bSend
+        sendBadge = tvSendBadge
 
-        val (bAction, tvActionIcon, _) = createBubbleView(
+        val (bAction, _) = createBubbleView(
             emoji = "❎",
-            ringColor = Color.parseColor("#F43F5E") // Rose for cancel initially
+            ringColor = Color.parseColor("#F43F5E")
         )
         actionBubble = bAction
-        actionIcon = tvActionIcon
+        actionIcon = bAction.getChildAt(0) as? TextView
         bAction.visibility = View.GONE
 
         bubbles.addView(bTotp)
@@ -247,33 +251,25 @@ class FloatingBubbleService : Service() {
         bubbles.addView(bSend)
         bubbles.addView(bAction)
 
-        // Attach drag + tap + long-press handlers on every bubble so dragging works anywhere on the bar
         attachBubbleTouch(bTotp, onTap = { engine.onBubbleTotpTap() }, onLongPress = { stopSelfCleanly() })
         attachBubbleTouch(bNext, onTap = { engine.onBubbleNextRowTap() })
         attachBubbleTouch(bLock, onTap = { engine.onBubbleLockTap() })
         attachBubbleTouch(bSend, onTap = { engine.onBubbleSendPayloadTap() })
         attachBubbleTouch(bAction, onTap = { engine.onBubbleActionStatusTap() })
 
-        overlayRoot = root
-        bubbleColumn = bubbles
-        chipColumn = chips
-
-        arrangeColumnsForSide()
-
         val metrics = resources.displayMetrics
-        val defaultX = if (savedRight) metrics.widthPixels else 0
-        val startX = if (savedX >= 0) savedX else defaultX
+        val bubbleW = dp(currentSettings.bubbleSizeDp)
+        val defaultX = if (savedRight) (metrics.widthPixels - bubbleW).coerceAtLeast(0) else 0
+        val startX = if (savedX >= 0) savedX.coerceIn(0, (metrics.widthPixels - bubbleW).coerceAtLeast(0)) else defaultX
         val startY = savedY.coerceIn(dp(60), (metrics.heightPixels - dp(260)).coerceAtLeast(dp(60)))
 
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-            else
-                @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE,
+            overlayWindowType(),
             WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
-                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
+                WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
@@ -281,45 +277,33 @@ class FloatingBubbleService : Service() {
             y = startY
         }
 
-        layoutParams = params
+        bubbleRoot = bubbles
+        bubbleParams = params
         applyBubbleAppearance(currentSettings)
 
-        runCatching { windowManager.addView(root, params) }
+        runCatching { windowManager.addView(bubbles, params) }
             .onFailure { engine.showToast("Overlay permission denied") }
-    }
-
-    private fun arrangeColumnsForSide() {
-        val root = overlayRoot ?: return
-        val bubbles = bubbleColumn ?: return
-        val chips = chipColumn ?: return
-        root.removeAllViews()
-        chips.gravity = if (snappedRight) Gravity.END else Gravity.START
-        if (snappedRight) {
-            root.addView(chips)
-            root.addView(bubbles)
-        } else {
-            root.addView(bubbles)
-            root.addView(chips)
-        }
     }
 
     private fun createBubbleView(
         emoji: String,
         ringColor: Int,
-        showBadge: Boolean = false
-    ): Triple<FrameLayout, TextView, TextView?> {
+        badgeColor: Int = Color.parseColor("#22D3EE"),
+        badgeTextColor: Int = Color.parseColor("#090C14"),
+        withBadge: Boolean = false
+    ): Pair<FrameLayout, TextView?> {
         val sizePx = dp(currentSettings.bubbleSizeDp)
         val container = FrameLayout(this).apply {
             layoutParams = LinearLayout.LayoutParams(sizePx, sizePx).apply {
                 bottomMargin = dp(8)
             }
             background = createBubbleDrawable(ringColor)
-            elevation = dp(6).toFloat()
+            elevation = dp(4).toFloat()
         }
 
         val iconView = TextView(this).apply {
             text = emoji
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, (currentSettings.bubbleSizeDp * 0.40f))
+            setTextSize(TypedValue.COMPLEX_UNIT_SP, currentSettings.bubbleSizeDp * 0.40f)
             gravity = Gravity.CENTER
             includeFontPadding = false
             layoutParams = FrameLayout.LayoutParams(
@@ -330,18 +314,18 @@ class FloatingBubbleService : Service() {
         container.addView(iconView)
 
         var badgeView: TextView? = null
-        if (showBadge) {
+        if (withBadge) {
             badgeView = TextView(this).apply {
                 visibility = View.GONE
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-                setTextColor(Color.parseColor("#090C14"))
+                setTextColor(badgeTextColor)
                 typeface = Typeface.DEFAULT_BOLD
                 gravity = Gravity.CENTER
                 setPadding(dp(4), dp(1), dp(4), dp(1))
                 background = GradientDrawable().apply {
                     shape = GradientDrawable.RECTANGLE
                     cornerRadius = dp(8).toFloat()
-                    setColor(Color.parseColor("#22D3EE"))
+                    setColor(badgeColor)
                 }
                 layoutParams = FrameLayout.LayoutParams(
                     FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -353,14 +337,13 @@ class FloatingBubbleService : Service() {
             }
             container.addView(badgeView)
         }
-
-        return Triple(container, iconView, badgeView)
+        return container to badgeView
     }
 
     private fun createBubbleDrawable(ringColor: Int): GradientDrawable {
         return GradientDrawable().apply {
             shape = GradientDrawable.OVAL
-            setColor(Color.parseColor("#EB0B0F1A")) // Near-black circle
+            setColor(Color.parseColor("#EB0B0F1A"))
             setStroke(dp(2), ringColor)
         }
     }
@@ -369,7 +352,10 @@ class FloatingBubbleService : Service() {
         currentSettings = settings
         val sizePx = dp(settings.bubbleSizeDp)
         val iconSp = settings.bubbleSizeDp * 0.40f
-        overlayRoot?.alpha = settings.bubbleOpacity
+        bubbleRoot?.alpha = settings.bubbleOpacity
+        chipRoot?.alpha = settings.bubbleOpacity
+
+        lockBubble?.visibility = if (settings.showLockBubble) View.VISIBLE else View.GONE
 
         val list = listOf(totpBubble, nextRowBubble, lockBubble, sendBubble, actionBubble)
         for (bubble in list) {
@@ -378,10 +364,152 @@ class FloatingBubbleService : Service() {
             lp.width = sizePx
             lp.height = sizePx
             bubble.layoutParams = lp
-            val firstChild = bubble.getChildAt(0) as? TextView
-            firstChild?.setTextSize(TypedValue.COMPLEX_UNIT_SP, iconSp)
+            (bubble.getChildAt(0) as? TextView)?.setTextSize(TypedValue.COMPLEX_UNIT_SP, iconSp)
+        }
+        repositionChipWindow()
+    }
+
+    // -------------------------------------------------------------------------
+    // Window 2: Separate Chips Overlay (WRAP_CONTENT, removed when empty!)
+    // -------------------------------------------------------------------------
+
+    private fun renderChips(chips: List<ReplyChip>) {
+        if (chips.isEmpty()) {
+            removeChipWindow()
+            return
+        }
+
+        val container = chipRoot ?: LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            alpha = currentSettings.bubbleOpacity
+        }.also { chipRoot = it }
+
+        container.removeAllViews()
+        container.gravity = if (snappedRight) Gravity.END else Gravity.START
+
+        for (chip in chips) {
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                setPadding(dp(10), dp(6), dp(10), dp(6))
+                background = GradientDrawable().apply {
+                    shape = GradientDrawable.RECTANGLE
+                    cornerRadius = dp(10).toFloat()
+                    setColor(Color.parseColor("#EB101726"))
+                    setStroke(dp(1), Color.parseColor("#6622D3EE"))
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LinearLayout.LayoutParams.WRAP_CONTENT,
+                    LinearLayout.LayoutParams.WRAP_CONTENT
+                ).apply {
+                    bottomMargin = dp(6)
+                }
+                elevation = dp(3).toFloat()
+                isClickable = true
+                isFocusable = true
+                setOnClickListener { engine.onChipTap(chip) }
+            }
+
+            val labelTv = TextView(this).apply {
+                text = chip.displayLabel
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
+                setTextColor(Color.parseColor("#94A3B8"))
+                includeFontPadding = false
+            }
+
+            val valueTv = TextView(this).apply {
+                text = chip.value
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
+                setTextColor(Color.parseColor("#E2F8FF"))
+                typeface = Typeface.MONOSPACE
+                includeFontPadding = false
+                maxWidth = dp(170)
+                setSingleLine(true)
+                ellipsize = TextUtils.TruncateAt.END
+            }
+
+            card.addView(labelTv)
+            card.addView(valueTv)
+            container.addView(card)
+        }
+
+        // Measure exact chip window width/height so it hugs the bubbles with zero wasted area
+        val wSpec = View.MeasureSpec.makeMeasureSpec(dp(180), View.MeasureSpec.AT_MOST)
+        val hSpec = View.MeasureSpec.makeMeasureSpec(resources.displayMetrics.heightPixels, View.MeasureSpec.AT_MOST)
+        container.measure(wSpec, hSpec)
+        val measuredW = container.measuredWidth
+
+        val bParams = bubbleParams ?: return
+        val gap = dp(8)
+        val targetX = if (snappedRight) {
+            (bParams.x - measuredW - gap).coerceAtLeast(0)
+        } else {
+            val bubbleW = bubbleRoot?.width?.takeIf { it > 0 } ?: dp(currentSettings.bubbleSizeDp)
+            (bParams.x + bubbleW + gap)
+        }
+
+        if (!isChipWindowAdded) {
+            val params = WindowManager.LayoutParams(
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                WindowManager.LayoutParams.WRAP_CONTENT,
+                overlayWindowType(),
+                WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or
+                    WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                    WindowManager.LayoutParams.FLAG_LAYOUT_NO_LIMITS,
+                PixelFormat.TRANSLUCENT
+            ).apply {
+                gravity = Gravity.TOP or Gravity.START
+                x = targetX
+                y = bParams.y
+            }
+            chipParams = params
+            runCatching {
+                windowManager.addView(container, params)
+                isChipWindowAdded = true
+            }
+        } else {
+            chipParams?.let { cp ->
+                cp.x = targetX
+                cp.y = bParams.y
+                runCatching { windowManager.updateViewLayout(container, cp) }
+            }
         }
     }
+
+    private fun repositionChipWindow() {
+        if (!isChipWindowAdded) return
+        val cRoot = chipRoot ?: return
+        val cp = chipParams ?: return
+        val bp = bubbleParams ?: return
+
+        cRoot.gravity = if (snappedRight) Gravity.END else Gravity.START
+        val wSpec = View.MeasureSpec.makeMeasureSpec(dp(180), View.MeasureSpec.AT_MOST)
+        val hSpec = View.MeasureSpec.makeMeasureSpec(resources.displayMetrics.heightPixels, View.MeasureSpec.AT_MOST)
+        cRoot.measure(wSpec, hSpec)
+        val chipW = cRoot.measuredWidth.takeIf { it > 0 } ?: cRoot.width
+        val bubbleW = bubbleRoot?.width?.takeIf { it > 0 } ?: dp(currentSettings.bubbleSizeDp)
+        val gap = dp(8)
+
+        cp.x = if (snappedRight) {
+            (bp.x - chipW - gap).coerceAtLeast(0)
+        } else {
+            bp.x + bubbleW + gap
+        }
+        cp.y = bp.y
+        runCatching { windowManager.updateViewLayout(cRoot, cp) }
+    }
+
+    private fun removeChipWindow() {
+        if (!isChipWindowAdded) return
+        chipRoot?.let { view ->
+            runCatching { windowManager.removeView(view) }
+        }
+        isChipWindowAdded = false
+        chipParams = null
+    }
+
+    // -------------------------------------------------------------------------
+    // State observers
+    // -------------------------------------------------------------------------
 
     private fun observeEngineState() {
         serviceScope.launch {
@@ -411,15 +539,24 @@ class FloatingBubbleService : Service() {
                     badge.visibility = View.VISIBLE
                     badge.text = "${rem}s"
                     val urgent = rem <= 6
-                    (badge.background as? GradientDrawable)?.setColor(
-                        Color.parseColor(if (urgent) "#F43F5E" else "#22D3EE")
-                    )
-                    totpBubble?.background = createBubbleDrawable(
-                        Color.parseColor(if (urgent) "#F43F5E" else "#22D3EE")
-                    )
+                    val c = Color.parseColor(if (urgent) "#F43F5E" else "#22D3EE")
+                    (badge.background as? GradientDrawable)?.setColor(c)
+                    totpBubble?.background = createBubbleDrawable(c)
                 } else {
                     badge.visibility = View.GONE
                     totpBubble?.background = createBubbleDrawable(Color.parseColor("#22D3EE"))
+                }
+            }
+        }
+
+        serviceScope.launch {
+            engine.pendingWritesCount.collect { count ->
+                val badge = sendBadge ?: return@collect
+                if (count > 0) {
+                    badge.visibility = View.VISIBLE
+                    badge.text = if (count > 9) "9+" else "$count"
+                } else {
+                    badge.visibility = View.GONE
                 }
             }
         }
@@ -432,68 +569,13 @@ class FloatingBubbleService : Service() {
 
         serviceScope.launch {
             engine.pendingConfirm2faSecret.collect { secret ->
-                if (secret != null) {
-                    showConfirm2faOverlay(secret)
-                } else {
-                    removeConfirmOverlay()
-                }
+                if (secret != null) showConfirm2faOverlay(secret) else removeConfirmOverlay()
             }
-        }
-    }
-
-    private fun renderChips(chips: List<ReplyChip>) {
-        val container = chipColumn ?: return
-        container.removeAllViews()
-        if (chips.isEmpty()) return
-
-        for (chip in chips) {
-            val card = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL
-                setPadding(dp(10), dp(6), dp(10), dp(6))
-                background = GradientDrawable().apply {
-                    shape = GradientDrawable.RECTANGLE
-                    cornerRadius = dp(10).toFloat()
-                    setColor(Color.parseColor("#E6101726"))
-                    setStroke(dp(1), Color.parseColor("#5522D3EE"))
-                }
-                layoutParams = LinearLayout.LayoutParams(
-                    LinearLayout.LayoutParams.WRAP_CONTENT,
-                    LinearLayout.LayoutParams.WRAP_CONTENT
-                ).apply {
-                    bottomMargin = dp(6)
-                }
-                elevation = dp(4).toFloat()
-                isClickable = true
-                isFocusable = true
-                setOnClickListener { engine.onChipTap(chip) }
-            }
-
-            val labelTv = TextView(this).apply {
-                text = chip.displayLabel
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 9.5f)
-                setTextColor(Color.parseColor("#94A3B8"))
-                includeFontPadding = false
-            }
-
-            val valueTv = TextView(this).apply {
-                text = chip.value
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 13.5f)
-                setTextColor(Color.parseColor("#E2F8FF"))
-                typeface = Typeface.MONOSPACE
-                includeFontPadding = false
-                maxWidth = dp(170)
-                setSingleLine(true)
-                ellipsize = android.text.TextUtils.TruncateAt.END
-            }
-
-            card.addView(labelTv)
-            card.addView(valueTv)
-            container.addView(card)
         }
     }
 
     // -------------------------------------------------------------------------
-    // Smooth drag + edge snap + tap + long-press
+    // Smooth Drag + Edge Snap (chips window follows bubble window!)
     // -------------------------------------------------------------------------
 
     @SuppressLint("ClickableViewAccessibility")
@@ -517,17 +599,18 @@ class FloatingBubbleService : Service() {
         }
 
         view.setOnTouchListener { v, event ->
-            val params = layoutParams ?: return@setOnTouchListener false
+            val bp = bubbleParams ?: return@setOnTouchListener false
+            val bRoot = bubbleRoot ?: return@setOnTouchListener false
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
                     edgeAnimator?.cancel()
-                    initialX = params.x
-                    initialY = params.y
+                    initialX = bp.x
+                    initialY = bp.y
                     downRawX = event.rawX
                     downRawY = event.rawY
                     isDragging = false
                     longPressTriggered = false
-                    v.animate().scaleX(0.92f).scaleY(0.92f).setDuration(90).start()
+                    v.animate().scaleX(0.92f).scaleY(0.92f).setDuration(80).start()
                     if (onLongPress != null) {
                         mainHandler.postDelayed(longPressRunnable, 650L)
                     }
@@ -543,24 +626,21 @@ class FloatingBubbleService : Service() {
                     }
                     if (isDragging) {
                         val metrics = resources.displayMetrics
-                        val rootW = overlayRoot?.width ?: dp(60)
-                        val rootH = overlayRoot?.height ?: dp(260)
-                        params.x = (initialX + dx).coerceIn(0, (metrics.widthPixels - rootW).coerceAtLeast(0))
-                        params.y = (initialY + dy).coerceIn(dp(24), (metrics.heightPixels - rootH).coerceAtLeast(dp(24)))
-                        runCatching { windowManager.updateViewLayout(overlayRoot, params) }
+                        val w = bRoot.width.takeIf { it > 0 } ?: dp(currentSettings.bubbleSizeDp)
+                        val h = bRoot.height.takeIf { it > 0 } ?: dp(260)
+                        bp.x = (initialX + dx).coerceIn(0, (metrics.widthPixels - w).coerceAtLeast(0))
+                        bp.y = (initialY + dy).coerceIn(dp(24), (metrics.heightPixels - h).coerceAtLeast(dp(24)))
+                        runCatching { windowManager.updateViewLayout(bRoot, bp) }
+                        repositionChipWindow()
                     }
                     true
                 }
 
                 MotionEvent.ACTION_UP, MotionEvent.ACTION_CANCEL -> {
                     mainHandler.removeCallbacks(longPressRunnable)
-                    v.animate().scaleX(1f).scaleY(1f).setDuration(110).start()
+                    v.animate().scaleX(1f).scaleY(1f).setDuration(100).start()
                     if (event.actionMasked == MotionEvent.ACTION_UP) {
-                        if (isDragging) {
-                            snapToNearestEdge()
-                        } else if (!longPressTriggered) {
-                            onTap()
-                        }
+                        if (isDragging) snapToNearestEdge() else if (!longPressTriggered) onTap()
                     }
                     true
                 }
@@ -571,35 +651,32 @@ class FloatingBubbleService : Service() {
     }
 
     private fun snapToNearestEdge() {
-        val params = layoutParams ?: return
-        val root = overlayRoot ?: return
+        val bp = bubbleParams ?: return
+        val bRoot = bubbleRoot ?: return
         val screenWidth = resources.displayMetrics.widthPixels
-        val rootWidth = root.width.coerceAtLeast(dp(60))
-        val centerX = params.x + rootWidth / 2
+        val w = bRoot.width.takeIf { it > 0 } ?: dp(currentSettings.bubbleSizeDp)
+        val centerX = bp.x + w / 2
         val targetRight = centerX >= screenWidth / 2
-        val targetX = if (targetRight) (screenWidth - rootWidth).coerceAtLeast(0) else 0
+        val targetX = if (targetRight) (screenWidth - w).coerceAtLeast(0) else 0
 
-        if (snappedRight != targetRight) {
-            snappedRight = targetRight
-            arrangeColumnsForSide()
-        }
+        snappedRight = targetRight
 
         edgeAnimator?.cancel()
-        edgeAnimator = ValueAnimator.ofInt(params.x, targetX).apply {
-            duration = 200L
+        edgeAnimator = ValueAnimator.ofInt(bp.x, targetX).apply {
+            duration = 180L
             interpolator = DecelerateInterpolator()
             addUpdateListener { anim ->
-                val value = anim.animatedValue as Int
-                params.x = value
-                runCatching { windowManager.updateViewLayout(root, params) }
+                bp.x = anim.animatedValue as Int
+                runCatching { windowManager.updateViewLayout(bRoot, bp) }
+                repositionChipWindow()
             }
             start()
         }
-        engine.prefs.saveBubblePosition(targetX, params.y, targetRight)
+        engine.prefs.saveBubblePosition(targetX, bp.y, targetRight)
     }
 
     // -------------------------------------------------------------------------
-    // Floating confirmation dialog for 🔒 ("Send 2FA secret to bot")
+    // Optional confirmation dialog for 🔒 ("Ask before sending")
     // -------------------------------------------------------------------------
 
     private fun showConfirm2faOverlay(secret: String) {
@@ -631,7 +708,7 @@ class FloatingBubbleService : Service() {
             typeface = Typeface.DEFAULT_BOLD
         }
         val body = TextView(this).apply {
-            text = "Active row secret ($masked) will be sent directly to your Telegram bot."
+            text = "Secret ($masked) is already copied. Send it to your bot now?"
             setTextColor(Color.parseColor("#CBD5E1"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
             setPadding(0, dp(8), 0, dp(16))
@@ -674,10 +751,7 @@ class FloatingBubbleService : Service() {
         val params = WindowManager.LayoutParams(
             WindowManager.LayoutParams.MATCH_PARENT,
             WindowManager.LayoutParams.MATCH_PARENT,
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O)
-                WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY
-            else
-                @Suppress("DEPRECATION") WindowManager.LayoutParams.TYPE_PHONE,
+            overlayWindowType(),
             WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
             PixelFormat.TRANSLUCENT
         )
@@ -692,10 +766,10 @@ class FloatingBubbleService : Service() {
         confirmOverlay = null
     }
 
-    private fun removeOverlayWindow() {
-        val view = overlayRoot ?: return
+    private fun removeBubbleWindow() {
+        val view = bubbleRoot ?: return
         runCatching { windowManager.removeView(view) }
-        overlayRoot = null
+        bubbleRoot = null
     }
 
     private fun dp(value: Int): Int {

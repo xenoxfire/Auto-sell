@@ -10,6 +10,7 @@ import android.os.VibratorManager
 import android.widget.Toast
 import com.example.data.PreferencesRepository
 import com.example.service.AutoPasteAccessibilityService
+import com.example.service.ClipboardReaderActivity
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -34,9 +35,10 @@ import java.util.Locale
 
 /**
  * Central process-wide automation engine shared by UI ViewModel and FloatingBubbleService.
- * Uses TDLib (official Telegram user client) to talk directly to the boss's bot as the user,
- * keeps the Google Sheet in memory, writes asynchronously through a queued channel,
- * and never blocks a floating bubble tap on the network.
+ * - Uses TDLib (official Telegram user client) talking strictly to boss's bot chat.
+ * - Persists active row across service kills/restarts.
+ * - Debounces SharedPreferences log writes (1.5s, background IO, max 200 entries) so UI never lags.
+ * - Retries failed Sheet writes 3x with short backoff and never drops clipboard text.
  */
 class AutomationEngine(
     private val appContext: Context,
@@ -46,7 +48,6 @@ class AutomationEngine(
     private val writeQueue = Channel<SheetWriteTask>(capacity = Channel.UNLIMITED)
 
     val tdClient = TdLibClient(appContext) { type, msg -> appendLog(type, msg) }
-
     val tdAuthState: StateFlow<TdAuthUiState> = tdClient.authState
 
     private val _tdCredentials = MutableStateFlow(TelegramCredentials())
@@ -109,7 +110,9 @@ class AutomationEngine(
     val toastEvents: SharedFlow<String> = _toastEvents.asSharedFlow()
 
     private var commandChainJob: Job? = null
+    private var autoActionJob: Job? = null
     private var totpTickerJob: Job? = null
+    private var logSaveJob: Job? = null
 
     @Volatile
     private var pendingReplyDeferred: CompletableDeferred<TdLibClient.IncomingTdMessage>? = null
@@ -124,46 +127,71 @@ class AutomationEngine(
         _settings.value = prefs.loadSettings()
         _logs.value = prefs.loadLogs()
 
+        // Restore persisted active row so bubbles can resume after service restart
+        val restoredRow = prefs.loadActiveRow()
+        if (restoredRow != null) {
+            _activeRow.value = restoredRow
+            _isActionBubbleVisible.value = true
+            _actionBubbleMode.value = if (restoredRow.payloadSent) {
+                ActionBubbleMode.COMPLETE
+            } else {
+                ActionBubbleMode.CANCEL
+            }
+        }
+
         val activeBot = getActiveBot()
         tdClient.setAllowedBotChatId(activeBot.resolvedChatId)
 
-        // Real-time TDLib incoming replies (strictly filtered to boss's bot chat)
         scope.launch {
             tdClient.incomingMessages.collect { msg ->
                 handleIncomingBotMessage(msg)
             }
         }
 
-        // Auto-reconnect saved Telegram user session on app startup
         val creds = prefs.loadTelegramCredentials()
         _tdCredentials.value = creds
         if (creds.apiId.isNotBlank() && creds.apiHash.isNotBlank()) {
             tdClient.initialize(creds.apiId, creds.apiHash)
         }
 
-        // Background sequential async Sheet writer
+        // Sequential async Sheet writer with 3 retries + short backoff
         scope.launch {
             for (task in writeQueue) {
                 val cfg = _sheetConfig.value
                 val timeout = _settings.value.sheetTimeoutSec
-                val res = GoogleSheetClient.writeCell(
-                    config = cfg,
-                    sheetRow1Based = task.sheetRow,
-                    colIndex0Based = task.colIndex,
-                    value = task.value,
-                    timeoutSec = timeout
-                )
+                val backoffs = longArrayOf(0L, 1000L, 2000L, 4000L)
+                var succeeded = false
+                var lastErr = ""
+
+                for (attempt in 0 until backoffs.size) {
+                    if (backoffs[attempt] > 0L) delay(backoffs[attempt])
+                    val res = GoogleSheetClient.writeCell(
+                        config = cfg,
+                        sheetRow1Based = task.sheetRow,
+                        colIndex0Based = task.colIndex,
+                        value = task.value,
+                        timeoutSec = timeout
+                    )
+                    if (res.ok) {
+                        succeeded = true
+                        break
+                    }
+                    lastErr = res.error
+                }
+
                 _pendingWritesCount.update { (it - 1).coerceAtLeast(0) }
-                if (res.ok) {
-                    val colLetter = GoogleSheetClient.columnIndexToLetter(task.colIndex)
-                    appendLog(LogType.SHEET_WRITE, "Sheet ${colLetter}${task.sheetRow} ← ${task.label}")
+                val colLetter = GoogleSheetClient.columnIndexToLetter(task.colIndex)
+                if (succeeded) {
+                    appendLog(LogType.SHEET_WRITE, "Sheet ${colLetter}${task.sheetRow} OK ← ${task.label}")
                 } else {
-                    appendLog(LogType.ERROR, "Sheet write failed (${task.label} R${task.sheetRow}): ${res.error}")
+                    appendLog(
+                        LogType.ERROR,
+                        "Sheet write FAILED (${colLetter}${task.sheetRow}, ${task.label}) after 3 retries: $lastErr"
+                    )
                 }
             }
         }
 
-        // Preload sheet into memory asynchronously on launch if configured
         val cfg = _sheetConfig.value
         if (cfg.sheetUrl.isNotBlank() || cfg.scriptUrl.isNotBlank()) {
             scope.launch { refreshSheet(silent = true) }
@@ -173,6 +201,17 @@ class AutomationEngine(
     fun getActiveBot(): BotProfile {
         val list = _bots.value
         return list.firstOrNull { it.id == _activeBotId.value } ?: list.first()
+    }
+
+    fun hasSheetWriteScript(): Boolean {
+        val cfg = _sheetConfig.value
+        return GoogleSheetClient.isAppsScriptUrl(cfg.scriptUrl) ||
+            GoogleSheetClient.isAppsScriptUrl(cfg.sheetUrl)
+    }
+
+    private fun setActiveRowPersisted(row: ActiveRowState?) {
+        _activeRow.value = row
+        prefs.saveActiveRow(row)
     }
 
     // -------------------------------------------------------------------------
@@ -207,11 +246,7 @@ class AutomationEngine(
         scope.launch {
             _authFeedback.value = ConnectionStatus.Testing
             val res = tdClient.submitAuthCode(code)
-            _authFeedback.value = if (res.ok) {
-                ConnectionStatus.Idle
-            } else {
-                ConnectionStatus.Failure(res.error)
-            }
+            _authFeedback.value = if (res.ok) ConnectionStatus.Idle else ConnectionStatus.Failure(res.error)
         }
     }
 
@@ -219,11 +254,7 @@ class AutomationEngine(
         scope.launch {
             _authFeedback.value = ConnectionStatus.Testing
             val res = tdClient.submitPassword(password)
-            _authFeedback.value = if (res.ok) {
-                ConnectionStatus.Idle
-            } else {
-                ConnectionStatus.Failure(res.error)
-            }
+            _authFeedback.value = if (res.ok) ConnectionStatus.Idle else ConnectionStatus.Failure(res.error)
         }
     }
 
@@ -287,11 +318,7 @@ class AutomationEngine(
     fun upsertBot(bot: BotProfile, selectImmediately: Boolean = true) {
         _bots.update { current ->
             val idx = current.indexOfFirst { it.id == bot.id }
-            if (idx >= 0) {
-                current.toMutableList().apply { set(idx, bot) }
-            } else {
-                current + bot
-            }
+            if (idx >= 0) current.toMutableList().apply { set(idx, bot) } else current + bot
         }
         prefs.saveBots(_bots.value)
         if (selectImmediately) {
@@ -355,6 +382,7 @@ class AutomationEngine(
         } else {
             appendLog(LogType.INFO, "Floating controls stopped")
             commandChainJob?.cancel()
+            autoActionJob?.cancel()
             pendingReplyDeferred?.cancel()
             totpTickerJob?.cancel()
             _totpCountdownSec.value = null
@@ -363,37 +391,65 @@ class AutomationEngine(
     }
 
     // -------------------------------------------------------------------------
-    // Real-time bot reply handler
+    // Real-time bot reply handler (Login → chips + Sheet Result + Auto Full name/Next)
     // -------------------------------------------------------------------------
 
     private fun handleIncomingBotMessage(msg: TdLibClient.IncomingTdMessage) {
         appendLog(LogType.BOT_REPLY, msg.text)
 
-        // Replace chips strictly with monospace entities matching Settings "Show keys"
+        val loginValue = TelegramBotClient.extractSecondNameValue(msg.text, msg.entities)
         val newChips = TelegramBotClient.parseMonospaceChips(
             text = msg.text,
             entities = msg.entities,
             showKeys = _settings.value.showKeys
         )
-        if (newChips.isNotEmpty()) {
+
+        // Chips appear ONLY when the bot sends a new reply containing Login
+        if (!loginValue.isNullOrBlank() && newChips.isNotEmpty()) {
             _chips.value = newChips
         }
 
-        // Capture "Login" / "Second name" value for the Sheet's Result column
-        val secondName = TelegramBotClient.extractSecondNameValue(msg.text, msg.entities)
         val row = _activeRow.value
-        if (!secondName.isNullOrBlank() && row != null) {
-            _activeRow.value = row.copy(secondName = secondName)
-            val resultCol = _sheetSnapshot.value.resolvedColumns.resultIndex
-            enqueueSheetWrite(
-                sheetRow = row.sheetRow,
-                colIndex = resultCol,
-                value = secondName,
-                label = "${BotConfig.SECOND_NAME_UI_LABEL}: $secondName"
-            )
+        if (!loginValue.isNullOrBlank()) {
+            if (row != null) {
+                val updated = row.copy(secondName = loginValue)
+                setActiveRowPersisted(updated)
+                val resultCol = _sheetSnapshot.value.resolvedColumns.resultIndex
+                enqueueSheetWrite(
+                    sheetRow = row.sheetRow,
+                    colIndex = resultCol,
+                    value = loginValue,
+                    label = "${BotConfig.SECOND_NAME_LABEL}: $loginValue"
+                )
+            }
+
+            // Auto Full name + Next when bot sends Login
+            val cfg = _settings.value
+            if (cfg.autoFillFullNameEnabled) {
+                autoActionJob?.cancel()
+                autoActionJob = scope.launch {
+                    val service = AutoPasteAccessibilityService.instance
+                    if (service == null) {
+                        appendLog(LogType.WARNING, "Auto Full name skipped: Accessibility service OFF")
+                        return@launch
+                    }
+                    val res = service.fillLabeledFieldAndTapNext(
+                        value = loginValue,
+                        fieldLabels = BotConfig.parseNameList(cfg.fullNameFieldLabels),
+                        nextButtonNames = BotConfig.parseNameList(cfg.nextButtonNames),
+                        fallbackToFirstEmpty = cfg.fallbackToFirstEmptyField,
+                        timeoutSec = cfg.fullNameTimeoutSec
+                    )
+                    if (res.success) {
+                        appendLog(LogType.INFO, "Auto: ${res.message}")
+                    } else {
+                        appendLog(LogType.WARNING, "Auto Full name: ${res.message}")
+                    }
+                }
+            }
         }
 
-        // Signal event-driven command waiter immediately (zero fixed delay!)
+        // Signal event-driven command waiter immediately
         val waiter = pendingReplyDeferred
         if (waiter != null && !waiter.isCompleted) {
             waiter.complete(msg)
@@ -420,7 +476,7 @@ class AutomationEngine(
                     cancelText = cfg.statusCancelText
                 )
                 val nextLabel = nextRow?.let { "Next free row: #$it" } ?: "No free rows left"
-                val writeFlag = if (snap.canWrite) "R/W ready" else "Read-only (add Script URL to write)"
+                val writeFlag = if (snap.canWrite) "R/W ready" else "Read-only (add Script URL)"
                 _sheetStatus.value = ConnectionStatus.Success("${snap.dataRowCount} rows · $nextLabel · $writeFlag")
                 if (!silent) {
                     appendLog(LogType.INFO, "Sheet synced: ${snap.dataRowCount} data rows ($nextLabel)")
@@ -437,6 +493,7 @@ class AutomationEngine(
     private fun enqueueSheetWrite(sheetRow: Int, colIndex: Int, value: String, label: String) {
         if (sheetRow < 1 || colIndex < 0) return
 
+        // Optimistic update in memory
         _sheetSnapshot.update { snap ->
             val mutableRows = snap.rows.map { it.toMutableList() }.toMutableList()
             val rIdx = sheetRow - 1
@@ -447,11 +504,9 @@ class AutomationEngine(
             snap.copy(rows = mutableRows)
         }
 
-        val cfg = _sheetConfig.value
-        val hasScript = GoogleSheetClient.isAppsScriptUrl(cfg.scriptUrl) ||
-            GoogleSheetClient.isAppsScriptUrl(cfg.sheetUrl)
-        if (!hasScript) {
-            appendLog(LogType.WARNING, "Local only (no Script URL): R$sheetRow ← $label")
+        if (!hasSheetWriteScript()) {
+            showToast("Sheet writing is OFF: add Script URL")
+            appendLog(LogType.ERROR, "Sheet writing is OFF (missing Script URL): R$sheetRow ← $label")
             return
         }
 
@@ -467,7 +522,7 @@ class AutomationEngine(
     }
 
     // -------------------------------------------------------------------------
-    // Floating Bubble Actions (ALL instant, never block on network!)
+    // Floating Bubble Actions
     // -------------------------------------------------------------------------
 
     fun onBubbleTotpTap() {
@@ -515,6 +570,7 @@ class AutomationEngine(
         val cfg = _sheetConfig.value
         if (snap.rows.size < 2) {
             showToast("Sheet empty — syncing…")
+            appendLog(LogType.ERROR, "Cannot pick row: Sheet is not loaded yet")
             refreshSheet(silent = false)
             return
         }
@@ -535,12 +591,13 @@ class AutomationEngine(
         val colB = snap.cellAt(nextRowNum, cols.colBIndex)
         val secret = if (cols.twoFaIndex >= 0) snap.cellAt(nextRowNum, cols.twoFaIndex) else ""
 
-        _activeRow.value = ActiveRowState(
+        val newRow = ActiveRowState(
             sheetRow = nextRowNum,
             colA = colA,
             colB = colB,
             twoFaSecret = secret
         )
+        setActiveRowPersisted(newRow)
         _actionBubbleMode.value = ActionBubbleMode.CANCEL
         _isActionBubbleVisible.value = true
         _chips.value = emptyList()
@@ -548,25 +605,51 @@ class AutomationEngine(
 
         appendLog(LogType.INFO, "Active Row #$nextRowNum selected (A: ${colA.take(30)}, B: ${colB.take(30)})")
 
-        // 1. Instant auto-paste via AccessibilityService
-        scope.launch(Dispatchers.Main) {
+        // 1. Auto-paste Col A & B, then Auto tap Log in, then Auto tap Col A text
+        val settingsSnap = _settings.value
+        autoActionJob?.cancel()
+        autoActionJob = scope.launch {
             val service = AutoPasteAccessibilityService.instance
             if (service == null) {
                 showToast("Enable Accessibility for auto-paste")
-                appendLog(LogType.WARNING, "AccessibilityService not enabled — skipped auto-paste")
+                appendLog(LogType.ERROR, "AccessibilityService OFF — auto-paste & auto-login skipped")
+                return@launch
+            }
+            val pasteRes = withContext(Dispatchers.Main) {
+                service.pasteTwoFields(colA, colB)
+            }
+            if (pasteRes.success) {
+                showToast("Row #$nextRowNum pasted (${pasteRes.filledCount}/2)")
+                appendLog(LogType.INFO, "Auto-pasted ${pasteRes.filledCount}/2 fields (${pasteRes.method})")
             } else {
-                val result = service.pasteTwoFields(colA, colB)
-                if (result.success) {
-                    showToast("Row #$nextRowNum pasted (${result.filledCount}/2)")
-                    appendLog(LogType.INFO, "Auto-pasted ${result.filledCount}/2 fields (${result.method})")
-                } else {
-                    showToast(result.message)
-                    appendLog(LogType.WARNING, "Auto-paste: ${result.message}")
+                showToast(pasteRes.message)
+                appendLog(LogType.WARNING, "Auto-paste: ${pasteRes.message}")
+                return@launch
+            }
+
+            if (settingsSnap.autoTapLoginEnabled) {
+                val loginRes = service.tapButtonByNames(
+                    buttonNames = BotConfig.parseNameList(settingsSnap.loginButtonNames),
+                    timeoutSec = settingsSnap.autoLoginTimeoutSec
+                )
+                appendLog(
+                    if (loginRes.success) LogType.INFO else LogType.WARNING,
+                    "Auto Login: ${loginRes.message}"
+                )
+                if (loginRes.success && settingsSnap.autoTapColAEnabled && colA.isNotBlank()) {
+                    val colARes = service.tapTextMatchingValue(
+                        targetValue = colA,
+                        timeoutSec = settingsSnap.autoLoginTimeoutSec
+                    )
+                    appendLog(
+                        if (colARes.success) LogType.INFO else LogType.WARNING,
+                        "Auto Tap A: ${colARes.message}"
+                    )
                 }
             }
         }
 
-        // 2. Event-driven sequential bot command chain via TDLib
+        // 2. Simultaneously start event-driven TDLib bot command chain
         startCommandChain()
     }
 
@@ -619,40 +702,66 @@ class AutomationEngine(
         }
     }
 
+    /**
+     * 🔒:
+     * - Send 2FA OFF -> copy only.
+     * - Send 2FA ON & Ask OFF -> copy AND send immediately.
+     * - Send 2FA ON & Ask ON -> copy AND show confirmation dialog before sending.
+     */
     fun onBubbleLockTap() {
         val row = _activeRow.value
         if (row == null) {
             showToast("No active row — tap 👥 first")
+            appendLog(LogType.ERROR, "🔒 failed: no active row")
             return
         }
         val secret = row.twoFaSecret
         if (secret.isBlank()) {
             showToast("No 2FA secret in row #${row.sheetRow}")
+            appendLog(LogType.ERROR, "🔒 failed: row #${row.sheetRow} has empty 2FA secret")
             return
         }
+
         hapticTick()
-        if (_settings.value.send2faToBot) {
+        copyToClipboard("2FA Secret", secret)
+        val cfg = _settings.value
+        if (!cfg.send2faToBot) {
+            showToast("Copied 2FA secret")
+            appendLog(LogType.INFO, "Copied 2FA secret from row #${row.sheetRow}")
+            return
+        }
+
+        if (cfg.askBeforeSending2fa) {
+            showToast("Copied — confirm send to bot")
             _pendingConfirm2faSecret.value = secret
         } else {
-            copyToClipboard("2FA Secret", secret)
-            showToast("Copied 2FA secret")
-            appendLog(LogType.INFO, "Copied 2FA secret from row #${row.sheetRow} to clipboard")
+            send2faSecretNow(secret, copiedToo = true)
         }
     }
 
     fun confirmSend2faToBot() {
         val secret = _pendingConfirm2faSecret.value ?: return
         _pendingConfirm2faSecret.value = null
+        send2faSecretNow(secret, copiedToo = false)
+    }
+
+    private fun send2faSecretNow(secret: String, copiedToo: Boolean) {
         val bot = getActiveBot()
-        if (tdAuthState.value !is TdAuthUiState.Ready || bot.resolvedChatId == 0L) {
-            showToast("Log in & resolve bot chat in Bot tab first")
+        if (tdAuthState.value !is TdAuthUiState.Ready) {
+            showToast("Copied (log in to Telegram to send)")
+            appendLog(LogType.ERROR, "🔒 send failed: Telegram not logged in")
+            return
+        }
+        if (bot.resolvedChatId == 0L) {
+            showToast("Copied (resolve bot link to send)")
+            appendLog(LogType.ERROR, "🔒 send failed: bot chat not resolved")
             return
         }
         scope.launch {
             appendLog(LogType.COMMAND, secret)
             val res = tdClient.sendTextToBot(bot.resolvedChatId, secret)
             if (res.ok) {
-                showToast("2FA secret sent to bot")
+                showToast(if (copiedToo) "Copied & sent 2FA secret" else "2FA secret sent")
             } else {
                 showToast("Send failed: ${res.error}")
                 appendLog(LogType.ERROR, "Failed to send 2FA secret: ${res.error}")
@@ -664,53 +773,87 @@ class AutomationEngine(
         _pendingConfirm2faSecret.value = null
     }
 
+    /**
+     * 📨: Reads exact clipboard via AccessibilityService first, falling back to
+     * transparent focusable ClipboardReaderActivity on Android 10+.
+     * Sends & writes EXACT clipboard text (zero trimming/prefix/suffix).
+     * Never silently returns. Switches ❎ -> ✅ immediately once non-empty clipboard is read.
+     */
     fun onBubbleSendPayloadTap() {
         val row = _activeRow.value
         if (row == null) {
             showToast("No active row — tap 👥 first")
-            return
-        }
-        val text = readClipboardText()
-        if (text.isBlank()) {
-            showToast("Clipboard is empty")
+            appendLog(LogType.ERROR, "📨 failed: no active row")
             return
         }
 
-        // Switch ❎ -> ✅ immediately with zero wait!
-        _actionBubbleMode.value = ActionBubbleMode.COMPLETE
-        _activeRow.value = row.copy(payloadSent = true)
         hapticTick()
-
-        val payloadCol = _sheetSnapshot.value.resolvedColumns.payloadIndex
-        val wordCount = text.trim().split(Regex("\\s+")).size
-        enqueueSheetWrite(
-            sheetRow = row.sheetRow,
-            colIndex = payloadCol,
-            value = text,
-            label = "Payload ($wordCount words, ${text.length} chars)"
-        )
-
-        val bot = getActiveBot()
-        if (tdAuthState.value !is TdAuthUiState.Ready || bot.resolvedChatId == 0L) {
-            showToast("Saved locally (connect Telegram & bot in Bot tab to send)")
-            appendLog(LogType.ERROR, "Payload not sent to Telegram: not logged in or bot chat missing")
-            return
-        }
-
-        showToast("Sending $wordCount words…")
         scope.launch {
-            val chunks = TelegramBotClient.splitMessageSafely(text)
-            appendLog(LogType.COMMAND, if (chunks.size > 1) "Payload ($wordCount words · ${chunks.size} parts):\n$text" else text)
-            val res = tdClient.sendTextToBot(bot.resolvedChatId, text)
-            if (res.ok) {
-                showToast(if (chunks.size > 1) "Sent all ${chunks.size} parts ($wordCount words)" else "Sent $wordCount words")
+            // 1. Read exact raw clipboard via AccessibilityService (permitted on Android 10+)
+            var exactText = AutoPasteAccessibilityService.instance?.readClipboardText().orEmpty()
+
+            // 2. Fallback: transparent focusable activity (reads clipboard in onWindowFocusChanged)
+            if (exactText.isEmpty()) {
+                val deferred = ClipboardReaderActivity.launchForClipboard(appContext)
+                exactText = withTimeoutOrNull(2500L) { deferred.await() }.orEmpty()
+            }
+
+            if (exactText.isEmpty()) {
+                showToast("Clipboard is empty")
+                appendLog(LogType.ERROR, "📨 failed: clipboard is empty (Accessibility + Activity fallback both returned empty)")
+                return@launch
+            }
+
+            // Switch ❎ -> ✅ INSTANTLY
+            _actionBubbleMode.value = ActionBubbleMode.COMPLETE
+            setActiveRowPersisted(row.copy(payloadSent = true))
+
+            val payloadCol = _sheetSnapshot.value.resolvedColumns.payloadIndex
+            val wordCount = exactText.trim().split(Regex("\\s+")).count { it.isNotEmpty() }
+
+            // Write EXACT raw text to Sheet payload column (no trim, no loss)
+            if (!hasSheetWriteScript()) {
+                showToast("Sheet writing is OFF: add Script URL")
+                appendLog(LogType.ERROR, "Sheet writing is OFF (missing Script URL): payload ($wordCount words) NOT written to row #${row.sheetRow}")
             } else {
-                appendLog(LogType.ERROR, "Payload send failed: ${res.error}")
+                enqueueSheetWrite(
+                    sheetRow = row.sheetRow,
+                    colIndex = payloadCol,
+                    value = exactText,
+                    label = "Payload ($wordCount words, ${exactText.length} chars)"
+                )
+            }
+
+            // Check Telegram state explicitly (never fail silently!)
+            val bot = getActiveBot()
+            if (tdAuthState.value !is TdAuthUiState.Ready) {
+                showToast("Telegram not logged in — cannot send")
+                appendLog(LogType.ERROR, "📨 send failed: Telegram account not logged in")
+                return@launch
+            }
+            if (bot.resolvedChatId == 0L) {
+                showToast("Bot link not resolved — open Bot tab")
+                appendLog(LogType.ERROR, "📨 send failed: boss's bot chat not resolved")
+                return@launch
+            }
+
+            val chunks = TelegramBotClient.splitMessageSafely(exactText)
+            showToast("Sending $wordCount words…")
+            appendLog(LogType.COMMAND, exactText)
+
+            val res = tdClient.sendTextToBot(bot.resolvedChatId, exactText)
+            if (res.ok) {
+                showToast(if (chunks.size > 1) "Sent ${chunks.size} parts ($wordCount words)" else "Sent $wordCount words")
+            } else {
+                appendLog(LogType.ERROR, "📨 send failed: ${res.error}")
                 showToast("Send error: ${res.error}")
             }
         }
     }
 
+    /**
+     * ✅ / ❎ — Clears chips immediately, closes active row, sends status command, queues sheet writes.
+     */
     fun onBubbleActionStatusTap() {
         val row = _activeRow.value ?: return
         val isComplete = _actionBubbleMode.value == ActionBubbleMode.COMPLETE
@@ -723,9 +866,11 @@ class AutomationEngine(
         val commandToSend = (if (isComplete) bot.lastCommand else bot.breakCommand).trim()
 
         commandChainJob?.cancel()
+        autoActionJob?.cancel()
         pendingReplyDeferred?.cancel()
         _isActionBubbleVisible.value = false
-        _activeRow.value = null
+        _chips.value = emptyList() // Clear chips immediately on ✅ / ❎
+        setActiveRowPersisted(null)
         _actionBubbleMode.value = ActionBubbleMode.CANCEL
         hapticTick()
 
@@ -734,19 +879,25 @@ class AutomationEngine(
 
         showToast(if (isComplete) "Row #${row.sheetRow} completed" else "Row #${row.sheetRow} cancelled")
 
-        if (commandToSend.isNotEmpty() && tdAuthState.value is TdAuthUiState.Ready && bot.resolvedChatId != 0L) {
-            scope.launch {
-                appendLog(LogType.COMMAND, commandToSend)
-                val res = tdClient.sendTextToBot(bot.resolvedChatId, commandToSend)
-                if (!res.ok) {
-                    appendLog(LogType.ERROR, "Status command failed: ${res.error}")
+        if (commandToSend.isNotEmpty()) {
+            if (tdAuthState.value !is TdAuthUiState.Ready) {
+                appendLog(LogType.ERROR, "Status command not sent: Telegram not logged in")
+            } else if (bot.resolvedChatId == 0L) {
+                appendLog(LogType.ERROR, "Status command not sent: bot chat not resolved")
+            } else {
+                scope.launch {
+                    appendLog(LogType.COMMAND, commandToSend)
+                    val res = tdClient.sendTextToBot(bot.resolvedChatId, commandToSend)
+                    if (!res.ok) {
+                        appendLog(LogType.ERROR, "Status command failed: ${res.error}")
+                    }
                 }
             }
         }
     }
 
     // -------------------------------------------------------------------------
-    // Chip copy, logs, clipboard, haptics
+    // Chip copy, debounced logs (max 200 entries), clipboard, haptics
     // -------------------------------------------------------------------------
 
     fun onChipTap(chip: ReplyChip) {
@@ -759,15 +910,27 @@ class AutomationEngine(
         val entry = LogEntry(timestampMs = System.currentTimeMillis(), type = type, text = text)
         _logs.update { current ->
             val updated = current + entry
-            val capped = if (updated.size > 400) updated.takeLast(400) else updated
-            prefs.saveLogs(capped)
-            capped
+            if (updated.size > PreferencesRepository.MAX_STORED_LOGS) {
+                updated.takeLast(PreferencesRepository.MAX_STORED_LOGS)
+            } else {
+                updated
+            }
+        }
+        scheduleDebouncedLogSave()
+    }
+
+    private fun scheduleDebouncedLogSave() {
+        logSaveJob?.cancel()
+        logSaveJob = scope.launch(Dispatchers.IO) {
+            delay(1500L)
+            prefs.saveLogs(_logs.value)
         }
     }
 
     fun clearLogs() {
+        logSaveJob?.cancel()
         _logs.value = emptyList()
-        prefs.saveLogs(emptyList())
+        scope.launch(Dispatchers.IO) { prefs.saveLogs(emptyList()) }
         showToast("Log cleared")
     }
 
@@ -785,18 +948,6 @@ class AutomationEngine(
         }
     }
 
-    fun readClipboardText(): String {
-        return runCatching {
-            val cm = appContext.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            val clip = cm.primaryClip ?: return@runCatching ""
-            if (clip.itemCount == 0) return@runCatching ""
-            val item = clip.getItemAt(0)
-            item.text?.toString()
-                ?: item.coerceToText(appContext)?.toString()
-                ?: ""
-        }.getOrDefault("")
-    }
-
     fun hapticTick() {
         runCatching {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -807,12 +958,7 @@ class AutomationEngine(
             } else {
                 @Suppress("DEPRECATION")
                 val v = appContext.getSystemService(Context.VIBRATOR_SERVICE) as Vibrator
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
-                    v.vibrate(VibrationEffect.createOneShot(20, VibrationEffect.DEFAULT_AMPLITUDE))
-                } else {
-                    @Suppress("DEPRECATION")
-                    v.vibrate(20)
-                }
+                v.vibrate(VibrationEffect.createOneShot(20, VibrationEffect.DEFAULT_AMPLITUDE))
             }
         }
     }
